@@ -1,3 +1,9 @@
+#[allow(dead_code, reason = "used once the search is written")]
+mod scan;
+#[cfg(test)]
+mod testutil;
+
 fn main() {
-    println!("Hello, world!");
+    eprintln!("cargo-underive is not usable yet. See the README for the plan.");
+    std::process::exit(2);
 }
