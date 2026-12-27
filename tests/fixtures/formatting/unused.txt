@@ -1,0 +1,12 @@
+src/lib.rs MultiLine Debug
+src/lib.rs MultiLine PartialEq
+src/lib.rs TwoAttributes Debug
+src/lib.rs Trailing Debug
+src/lib.rs Trailing Clone
+src/lib.rs SameLine Debug
+src/lib.rs Indented Debug
+src/lib.rs Indented PartialEq
+src/lib.rs NoSpaces Debug
+src/lib.rs NoSpaces Clone
+src/lib.rs Sandwich Clone
+src/lib.rs Sandwich Debug

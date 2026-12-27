@@ -1,0 +1,6 @@
+src/lib.rs Mode Debug
+src/lib.rs Mode Clone
+src/lib.rs Mode Copy
+src/lib.rs Mode PartialEq
+src/lib.rs Level Debug
+src/lib.rs Level Default

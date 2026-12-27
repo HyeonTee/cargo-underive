@@ -1,1 +1,4 @@
 /target
+/tests/fixtures/**/Cargo.lock
+/tests/fixtures/**/target
+__pycache__/

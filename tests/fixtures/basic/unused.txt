@@ -1,0 +1,7 @@
+src/lib.rs Id Debug
+src/lib.rs Inner Default
+src/lib.rs Outer Debug
+src/lib.rs Pt Debug
+src/lib.rs Pt Default
+src/lib.rs Unused Debug
+src/lib.rs Unused Clone

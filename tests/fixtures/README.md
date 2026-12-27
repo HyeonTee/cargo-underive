@@ -1,0 +1,27 @@
+# Fixtures
+
+Each directory is a small Cargo package or workspace with a known answer. They are the test data for every part of cargo-underive.
+
+| File | Meaning |
+|---|---|
+| `unused.txt` | The unused derives, one per line: the file (relative to the fixture), the type and the trait. Every other candidate is used. |
+| `known-missed.txt` | Unused derives that cargo-underive is allowed not to report, with the reason. They are also listed in `unused.txt`. |
+| `fixed/` | The source files as they must be after `--fix`, for the fixtures that test editing. |
+
+`unused.txt` is written by hand and checked by `tools/underive_proto.py oracle`, which does not read compiler errors: it removes the listed derives and expects the fixture to compile, then removes each remaining candidate on its own and expects it not to.
+
+| Fixture | What it covers |
+|---|---|
+| `basic` | Uses through a method call, a bound, a formatting string and a collection |
+| `chains` | A derive used only because another derive needs it; a union |
+| `copy` | `Copy`, including an error that does not name the type |
+| `helpers` | `#[default]` goes with `Default` |
+| `serde` | `Serialize`, `Deserialize` and `#[serde(...)]` on types and fields |
+| `same-name` | Two types with one name (ADR-0002) |
+| `generic` | Type and lifetime parameters |
+| `visibility` | A publishable crate: `pub` types are not candidates (ADR-0003) |
+| `workspace` | Three members, one publishable, with uses across crates |
+| `targets` | Uses only in unit tests, integration tests and examples |
+| `formatting` | Multi-line, repeated, indented and same-line derive attributes |
+| `not-candidates` | Derives in macros and behind `cfg_attr`; derive-like text in comments and strings |
+| `third-party` | A derive that is out of scope and what it needs |

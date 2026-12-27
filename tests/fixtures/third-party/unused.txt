@@ -1,0 +1,2 @@
+src/lib.rs Bad Clone
+src/lib.rs Failure PartialEq

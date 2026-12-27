@@ -1,0 +1,2 @@
+# ADR-0002: types are matched by name, so `Clone` is restored on both `Wire`s.
+src/b.rs Wire Clone

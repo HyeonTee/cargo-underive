@@ -1,0 +1,5 @@
+# A crate that can be published: its `pub` types are not candidates.
+[package]
+name = "fixture-ws-core"
+version = "0.0.0"
+edition = "2024"
