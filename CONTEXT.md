@@ -1,0 +1,58 @@
+# Glossary
+
+This file fixes the meaning of the words used in cargo-underive's docs and code. cargo-underive finds the derives in a Cargo workspace that nothing uses.
+
+Type names are a direction and are settled when the code is written.
+
+## What is examined
+
+**Derive**:
+One trait named in a `#[derive(...)]` attribute on one type. `#[derive(Clone, Hash)]` on `Order` is two derives: (`Order`, `Clone`) and (`Order`, `Hash`).
+_Avoid_: derive attribute (that is the whole `#[derive(...)]`), impl
+
+**Helper attribute**:
+An attribute that only has meaning while a certain derive is present, such as `#[serde(rename = "n")]` for `Serialize` and `Deserialize`, or `#[default]` for `Default`.
+_Avoid_: inert attribute, derive attribute
+
+**Candidate**:
+A derive that cargo-underive is allowed to remove. A derive that is out of scope (a trait it does not handle, or a public type in a published crate) is not a candidate and is never touched.
+_Avoid_: target
+
+**Closed crate**:
+A crate with `publish = false`. Every use of its types is inside the workspace, so its public types are candidates too.
+_Avoid_: internal crate, private crate
+
+## Verdicts
+
+**Used derive**:
+A candidate without which the workspace does not compile.
+_Avoid_: needed, required
+
+**Unused derive**:
+A candidate that can be removed, together with every other unused derive, and the workspace still compiles in every check configuration.
+_Avoid_: dead derive, redundant derive
+
+## The search
+
+**Check configuration**:
+One way of compiling the workspace: a set of features and a target. A derive is unused only if it is unused in all of them.
+_Avoid_: profile, build
+
+**Round**:
+One compile of the workspace with the current set of removed candidates, followed by restoring the candidates its errors point to.
+_Avoid_: iteration, pass
+
+**Restore**:
+To put a removed candidate back because a round showed that it is used.
+_Avoid_: re-add, revert
+
+**Attribution**:
+Reading a compiler error as "this type needs this trait", which names the derive to restore.
+_Avoid_: parsing, matching
+
+**Unattributed error**:
+A compiler error from which no removed candidate can be named.
+
+**Bisection**:
+The fallback when a round leaves only unattributed errors: restore half of the removed candidates and compile again, narrowing down which ones are used.
+_Avoid_: binary search, fallback (alone)

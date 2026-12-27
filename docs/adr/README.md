@@ -1,0 +1,30 @@
+# Architecture decision records (ADR)
+
+This directory records decisions that are hard to reverse, or that will later prompt the question "why was it done this way?".
+
+## Rules
+
+1. The file name is `NNNN-short-english-summary.md`, numbered in order. Numbers are never reused.
+2. A new ADR starts as a copy of [`template.md`](template.md).
+3. An accepted ADR must match the implementation. When a decision changes, edit that ADR directly and change the implementation in the same commit. An ADR holds only the decision currently in force; the reason for the change goes in the commit message.
+4. Only when a decision is dropped entirely and moved to another ADR does the old ADR's status change to `Superseded (ADR-NNNN)`.
+5. An "Open questions" entry is deleted once it is answered, and the answer is written in that ADR's decision.
+6. When you add an ADR, add it to the index below too.
+
+The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
+
+## Status
+
+- `Proposed`: under discussion; it does not have to be followed yet.
+- `Accepted`: it must be followed.
+- `Superseded (ADR-NNNN)`: no longer in force.
+- `Withdrawn`: retracted without a replacement.
+
+## Index
+
+| Number | Title | Status |
+|---|---|---|
+| [0001](0001-find-unused-derives-by-removing-and-compiling.md) | Find unused derives by removing them and compiling | Accepted |
+| [0002](0002-attribute-errors-and-fall-back-to-bisection.md) | Read compiler errors to decide what to restore, and fall back to bisection | Accepted |
+| [0003](0003-public-types-only-in-closed-crates.md) | Examine public types only in crates that are not published | Accepted |
+| [0004](0004-search-in-place-and-restore.md) | Search in the working tree and restore the files afterwards | Accepted |
