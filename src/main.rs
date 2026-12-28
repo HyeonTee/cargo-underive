@@ -1,4 +1,6 @@
 #[allow(dead_code, reason = "used once the search is written")]
+mod edit;
+#[allow(dead_code, reason = "used once the search is written")]
 mod scan;
 #[cfg(test)]
 mod testutil;
