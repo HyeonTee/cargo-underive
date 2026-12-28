@@ -129,18 +129,35 @@ def load(root):
     return files, types
 
 
+def library_files(package_dir):
+    """The files of the package's library: `src/lib.rs` and the modules it declares."""
+    found, todo = set(), [os.path.join(package_dir, 'src', 'lib.rs')]
+    while todo:
+        p = todo.pop()
+        if p in found or not os.path.exists(p): continue
+        found.add(p)
+        base = os.path.dirname(p)
+        if os.path.basename(p) not in ('lib.rs', 'mod.rs', 'main.rs'):
+            base = os.path.join(base, os.path.basename(p)[:-3])
+        for m in re.finditer(r'^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;', open(p).read(), re.M):
+            todo += [os.path.join(base, m.group(1) + '.rs'), os.path.join(base, m.group(1), 'mod.rs')]
+    return found
+
+
 def closed_crate(path):
+    """ADR-0003: `publish = false`, or a file that is not part of the package's library."""
     d = os.path.dirname(path)
     while len(d) > 1:
         manifest = os.path.join(d, 'Cargo.toml')
         if os.path.exists(manifest) and '[package]' in open(manifest).read():
-            return re.search(r'^publish\s*=\s*false', open(manifest).read(), re.M) is not None
+            if re.search(r'^publish\s*=\s*false', open(manifest).read(), re.M): return True
+            return os.path.abspath(path) not in library_files(os.path.abspath(d))
         d = os.path.dirname(d)
     return False
 
 
 def candidates(types, all_public=False):
-    """ADR-0003: public types are candidates only in a closed crate."""
+    """ADR-0003: public types are candidates only where nothing outside the workspace can use them."""
     out = set()
     for i, t in enumerate(types):
         if t.public and not all_public and not closed_crate(t.file): continue

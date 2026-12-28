@@ -1,0 +1,8 @@
+src/cli.rs Command Debug
+src/cli.rs Command Clone
+src/cli.rs Command Copy
+src/cli.rs Command Eq
+src/lib.rs Internal Debug
+src/main.rs Options Clone
+src/shared.rs Local Debug
+src/shared.rs Local Clone

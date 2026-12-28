@@ -54,7 +54,7 @@ The source files are edited in place while it runs. Without `--fix` they are put
 
 - The standard derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) and serde's `Serialize` and `Deserialize`. Other derives are never touched.
 - `#[serde(...)]` and `#[default]` are removed together with the last derive they belong to.
-- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false`, and in a package without a library, public types too.
+- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false`, and in the files that are only part of a binary, a test, an example or a benchmark, public types too.
 
 A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 

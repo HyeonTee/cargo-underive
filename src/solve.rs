@@ -277,6 +277,7 @@ mod tests {
                 success: errors.is_empty(),
                 errors,
                 compiled: BTreeSet::new(),
+                in_libraries: BTreeSet::new(),
                 rebuilt: BTreeSet::new(),
                 unused_imports: Vec::new(),
             })
@@ -631,6 +632,7 @@ mod tests {
         fixture_targets: "targets",
         fixture_third_party: "third-party",
         fixture_visibility: "visibility",
+        fixture_binary: "binary",
         fixture_features: "features",
         fixture_workspace: "workspace",
     }
@@ -639,6 +641,6 @@ mod tests {
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 15);
+        assert_eq!(testutil::fixtures().len(), 16);
     }
 }

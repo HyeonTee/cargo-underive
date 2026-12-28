@@ -2,8 +2,9 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.3.0 (2026-12-28)
 
+- In a package with a library and a binary, the public types in the files that only the binary is built from are examined. Before, the library made the whole package off limits.
 - One run finds what used to take two. After a search that had to bisect, the derives it put back are tried again, since some were only needed by derives that turned out to be unused.
 - A type mismatch that differs only by a reference (`Vec<&Order>` where `Vec<Order>` is expected) is read as a missing `Clone`, which saves the bisection for `value.clone()` on a reference.
 - When removing an unused import breaks another target, only the imports the errors name are kept. Before, the whole file kept its unused imports.

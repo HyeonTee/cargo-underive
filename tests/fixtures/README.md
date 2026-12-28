@@ -23,6 +23,7 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `targets` | Uses only in unit tests, integration tests and examples |
 | `formatting` | Multi-line, repeated, indented and same-line derive attributes |
 | `not-candidates` | Derives in macros and behind `cfg_attr`; derive-like text in comments and strings |
+| `binary` | A package with a library and a binary: `pub` types in the files that only the binary is built from (ADR-0003) |
 | `features` | Uses and types behind a feature that is off by default; a file that is only compiled with the feature (ADR-0006) |
 | `imports` | Imports left unused by a removed derive, in a crate where warnings are errors (ADR-0005). It compiles only with the lints capped |
 | `third-party` | A derive that is out of scope and what it needs |

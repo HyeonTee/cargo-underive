@@ -19,7 +19,7 @@ A derive that cargo-underive is allowed to remove. A derive that is out of scope
 _Avoid_: target
 
 **Closed crate**:
-A crate whose types cannot be used from outside the workspace: one with `publish = false`, or a package without a library target. Its public types are candidates too.
+A crate whose types cannot be used from outside the workspace: a package with `publish = false`, or a target that is not a library, such as a binary. Its public types are candidates too.
 _Avoid_: internal crate, private crate
 
 ## Verdicts

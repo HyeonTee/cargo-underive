@@ -99,6 +99,9 @@ pub struct Outcome {
     /// dependency files list them. A file of the workspace that is missing here was not
     /// part of any target, or sits behind a `#[cfg]` that was off.
     pub compiled: BTreeSet<PathBuf>,
+    /// The part of `compiled` that went into a target other crates can depend on: a
+    /// library or a procedural macro, and not a binary, test, example or benchmark.
+    pub in_libraries: BTreeSet<PathBuf>,
     /// The manifests of the packages of which cargo compiled a target in this run, and did
     /// not take it from its cache.
     pub rebuilt: BTreeSet<PathBuf>,
@@ -222,12 +225,17 @@ impl Check {
             make_absolute(diagnostic, &self.root);
         }
         let mut compiled = BTreeSet::new();
-        for artifact in &artifacts {
+        let mut in_libraries = BTreeSet::new();
+        for (artifact, library) in &artifacts {
             if let Some(text) = dep_info_of(artifact).and_then(|p| std::fs::read_to_string(p).ok())
             {
                 for source in sources_in_dep_info(&text) {
                     let path = self.root.join(source);
-                    compiled.insert(crate::workspace::resolved(&path).unwrap_or(path));
+                    let path = crate::workspace::resolved(&path).unwrap_or(path);
+                    if *library {
+                        in_libraries.insert(path.clone());
+                    }
+                    compiled.insert(path);
                 }
             }
         }
@@ -242,6 +250,7 @@ impl Check {
             errors,
             unused_imports,
             compiled,
+            in_libraries,
             rebuilt,
         })
     }
@@ -257,8 +266,14 @@ fn parse(stdout: &str) -> Parsed {
         message: Option<serde_json::Value>,
         #[serde(default)]
         filenames: Vec<PathBuf>,
+        target: Option<Target>,
         manifest_path: Option<PathBuf>,
         fresh: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        #[serde(default)]
+        kind: Vec<String>,
     }
     let mut errors = Vec::new();
     let mut unused_imports = Vec::new();
@@ -270,7 +285,11 @@ fn parse(stdout: &str) -> Parsed {
             continue;
         };
         if parsed.reason == "compiler-artifact" {
-            artifacts.extend(parsed.filenames);
+            // Without a kind, assume the kind that asks for more care.
+            let library = parsed
+                .target
+                .is_none_or(|t| t.kind.is_empty() || t.kind.iter().any(|k| is_library_kind(k)));
+            artifacts.extend(parsed.filenames.into_iter().map(|file| (file, library)));
             if let (Some(manifest), Some(false)) = (parsed.manifest_path, parsed.fresh) {
                 rebuilt.insert(crate::workspace::resolved(&manifest).unwrap_or(manifest));
             }
@@ -305,9 +324,16 @@ fn parse(stdout: &str) -> Parsed {
 struct Parsed {
     errors: Vec<Diagnostic>,
     unused_imports: Vec<Diagnostic>,
-    /// The files of every artifact, fresh or not.
-    artifacts: Vec<PathBuf>,
+    /// The files of every artifact, fresh or not, each with whether its target is one that
+    /// other crates can depend on.
+    artifacts: Vec<(PathBuf, bool)>,
     rebuilt: BTreeSet<PathBuf>,
+}
+
+/// Whether a target of this kind can be a dependency of another crate. `lib`, `rlib`,
+/// `dylib`, `cdylib`, `staticlib` and `proc-macro` can; the kinds named here cannot.
+pub fn is_library_kind(kind: &str) -> bool {
+    !matches!(kind, "bin" | "test" | "example" | "bench" | "custom-build")
 }
 
 /// The dependency file the compiler wrote next to an artifact: `deps/libfoo-1a2b.rmeta`
@@ -348,7 +374,9 @@ mod tests {
     #[test]
     fn errors_are_read_and_everything_else_is_skipped() {
         let stdout = concat!(
-            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x"},"filenames":["/t/debug/deps/libx-1a.rmeta"],"manifest_path":"/w/Cargo.toml","fresh":false}"#,
+            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x","kind":["lib"]},"filenames":["/t/debug/deps/libx-1a.rmeta"],"manifest_path":"/w/Cargo.toml","fresh":false}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x","kind":["bin"]},"filenames":["/t/debug/deps/libx-2b.rmeta"],"manifest_path":"/w/Cargo.toml","fresh":false}"#,
             "\n",
             r#"{"reason":"compiler-artifact","filenames":[],"manifest_path":"/dep/Cargo.toml","fresh":true}"#,
             "\n",
@@ -375,7 +403,13 @@ mod tests {
             (errors[0].spans[0].byte_start, errors[0].spans[0].byte_end),
             (1, 2)
         );
-        assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libx-1a.rmeta")]);
+        assert_eq!(
+            artifacts,
+            [
+                (PathBuf::from("/t/debug/deps/libx-1a.rmeta"), true),
+                (PathBuf::from("/t/debug/deps/libx-2b.rmeta"), false),
+            ]
+        );
         assert_eq!(rebuilt, BTreeSet::from([PathBuf::from("/w/Cargo.toml")]));
         assert_eq!(errors.len(), 1);
         let error = &errors[0];

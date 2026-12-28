@@ -114,14 +114,12 @@ impl Package {
     /// Nothing outside the workspace can use the types of this package (ADR-0003).
     fn closed(&self) -> bool {
         let unpublished = self.publish.as_ref().is_some_and(|to| to.is_empty());
-        // Other crates can only depend on a library. The kinds that are not one:
+        // Other crates can only depend on a library.
         let no_library = |target: &Target| {
-            target.kind.iter().all(|kind| {
-                matches!(
-                    kind.as_str(),
-                    "bin" | "test" | "example" | "bench" | "custom-build"
-                )
-            })
+            !target
+                .kind
+                .iter()
+                .any(|kind| crate::check::is_library_kind(kind))
         };
         unpublished || (!self.targets.is_empty() && self.targets.iter().all(no_library))
     }
@@ -204,7 +202,9 @@ impl Workspace {
                     Condition::Features => seen.all_features,
                     Condition::Other => false,
                 };
-                if !was_seen || (decl.public && !file.closed) {
+                // A file that is in no library target has no users outside its package.
+                let closed = file.closed || !seen.in_libraries.contains(&file.path);
+                if !was_seen || (decl.public && !closed) {
                     continue;
                 }
                 for (attr, derive_attr) in decl.derive_attrs.iter().enumerate() {
@@ -235,6 +235,9 @@ pub struct Seen {
     /// The files that went into a target in at least one check configuration
     /// ([`Outcome::compiled`]).
     pub compiled: BTreeSet<PathBuf>,
+    /// The files that went into a library target in at least one check configuration
+    /// ([`Outcome::in_libraries`]).
+    pub in_libraries: BTreeSet<PathBuf>,
     /// One of the check configurations had every feature on, so it compiled the code
     /// whose only condition is a feature.
     pub all_features: bool,
@@ -463,6 +466,7 @@ mod tests {
     fn all_files(workspace: &Workspace) -> Seen {
         Seen {
             compiled: workspace.files.iter().map(|f| f.path.clone()).collect(),
+            in_libraries: workspace.files.iter().map(|f| f.path.clone()).collect(),
             all_features: false,
         }
     }
@@ -522,6 +526,7 @@ mod tests {
         let lib = workspace.root.join("src/lib.rs");
         let candidates = workspace.candidates(&Seen {
             compiled: BTreeSet::from([lib.clone()]),
+            in_libraries: BTreeSet::from([lib.clone()]),
             all_features: false,
         });
         assert!(!candidates.is_empty());

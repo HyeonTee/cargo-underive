@@ -71,6 +71,7 @@ pub fn baseline(
             Ok(outcome) if outcome.success => {
                 check.sources = Some(outcome.compiled.clone());
                 baseline.seen.compiled.extend(outcome.compiled);
+                baseline.seen.in_libraries.extend(outcome.in_libraries);
                 baseline.seen.all_features |= check.features == Features::All;
                 baseline
                     .known_imports
