@@ -17,6 +17,9 @@ pub struct Request {
     pub features: Vec<String>,
     /// One more configuration without the default features.
     pub no_default_features: bool,
+    /// For each target triple, the configurations of the default features and of all
+    /// features once more, compiled for that platform.
+    pub targets: Vec<String>,
 }
 
 /// The result of compiling the unchanged workspace.
@@ -41,19 +44,29 @@ pub fn baseline(
     base: &Check,
     request: &Request,
 ) -> Result<Baseline, String> {
-    let mut wanted: Vec<(Features, bool)> = vec![(Features::Default, true)];
+    // Each with whether it must compile.
+    let mut wanted: Vec<(Option<String>, Features, bool)> = vec![(None, Features::Default, true)];
     if workspace.has_features {
-        wanted.push((Features::All, false));
+        wanted.push((None, Features::All, false));
     }
     if request.no_default_features {
-        wanted.push((Features::NoDefault, true));
+        wanted.push((None, Features::NoDefault, true));
     }
     for list in &request.features {
-        let features = Features::List(list.clone());
-        if !wanted.iter().any(|(known, _)| *known == features) {
-            wanted.push((features, true));
+        wanted.push((None, Features::List(list.clone()), true));
+    }
+    for target in &request.targets {
+        wanted.push((Some(target.clone()), Features::Default, true));
+        if workspace.has_features {
+            wanted.push((Some(target.clone()), Features::All, false));
         }
     }
+    let mut once = Vec::new();
+    wanted.retain(|(target, features, _)| {
+        let new = !once.contains(&(target.clone(), features.clone()));
+        once.push((target.clone(), features.clone()));
+        new
+    });
 
     let mut baseline = Baseline {
         checks: Vec::new(),
@@ -61,12 +74,13 @@ pub fn baseline(
         known_imports: BTreeSet::new(),
         left_out: Vec::new(),
     };
-    for (features, required) in wanted {
+    for (target, features, required) in wanted {
         let mut check = Check {
             features,
+            target,
             ..base.clone()
         };
-        let name = check.features.name();
+        let name = check.name();
         let failure = match check.run() {
             Ok(outcome) if outcome.success => {
                 check.sources = Some(outcome.compiled.clone());
@@ -86,8 +100,15 @@ pub fn baseline(
             Err(e) => e.to_string(),
         };
         if required {
+            // What a compile for a platform without its standard library says.
+            let hint = match &check.target {
+                Some(target) if failure.contains("can't find crate for") => {
+                    format!("; if the target is not installed: `rustup target add {target}`")
+                }
+                _ => String::new(),
+            };
             return Err(format!(
-                "the workspace does not compile as it is with {name} ({failure})"
+                "the workspace does not compile as it is with {name} ({failure}){hint}"
             ));
         }
         baseline.left_out.push(format!(
@@ -103,7 +124,7 @@ mod tests {
     use crate::testutil;
 
     fn names(baseline: &Baseline) -> Vec<String> {
-        baseline.checks.iter().map(|c| c.features.name()).collect()
+        baseline.checks.iter().map(Check::name).collect()
     }
 
     #[test]
@@ -155,6 +176,7 @@ mod tests {
         let request = Request {
             features: vec!["extra".to_owned(), "extra".to_owned()],
             no_default_features: true,
+            targets: Vec::new(),
         };
         let baseline = baseline(&workspace, &Check::new(&workspace.root), &request).unwrap();
         assert_eq!(
@@ -166,6 +188,55 @@ mod tests {
                 "features extra"
             ]
         );
+    }
+
+    #[test]
+    fn a_target_adds_its_own_configurations() {
+        let copy = testutil::copy_of("features", "configure-target");
+        let workspace = Workspace::load(&copy).unwrap();
+        // The platform the tests run on is the one target that is sure to be installed.
+        let host = host();
+        let request = Request {
+            targets: vec![host.clone(), host.clone()],
+            ..Request::default()
+        };
+        let baseline = baseline(&workspace, &Check::new(&workspace.root), &request).unwrap();
+        assert_eq!(
+            names(&baseline),
+            [
+                "default features".to_owned(),
+                "all features".to_owned(),
+                format!("default features for {host}"),
+                format!("all features for {host}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_target_that_is_not_installed_is_an_error_that_says_so() {
+        let copy = testutil::copy_of("basic", "configure-no-target");
+        let workspace = Workspace::load(&copy).unwrap();
+        let request = Request {
+            targets: vec!["no-such-target".to_owned()],
+            ..Request::default()
+        };
+        let error = baseline(&workspace, &Check::new(&workspace.root), &request).unwrap_err();
+        assert!(
+            error.contains("default features for no-such-target"),
+            "{error}"
+        );
+    }
+
+    fn host() -> String {
+        let output = std::process::Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .unwrap()
+            .to_owned()
     }
 
     #[test]
@@ -190,6 +261,7 @@ mod tests {
         let request = Request {
             features: vec!["extra".to_owned()],
             no_default_features: false,
+            targets: Vec::new(),
         };
         let error = self::baseline(&workspace, &base, &request).unwrap_err();
         assert!(error.contains("features extra"), "{error}");

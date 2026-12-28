@@ -2,6 +2,12 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- `--target <TRIPLE>` also compiles for that platform, so that a derive only `#[cfg(windows)]` code uses is not reported from Linux.
+- `--verbose` prints the compiler errors that a round could not read and had to guess about.
+- A set of derives that did not compile is not compiled a second time, which saves a compile or two when the search bisects.
+
 ## 0.3.0 (2026-12-28)
 
 - In a package with a library and a binary, the public types in the files that only the binary is built from are examined. Before, the library made the whole package off limits.

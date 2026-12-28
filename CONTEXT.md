@@ -35,7 +35,7 @@ _Avoid_: dead derive, redundant derive
 ## The search
 
 **Check configuration**:
-One way of compiling the workspace, which today means a choice of features. A derive is unused only if it is unused in all of them.
+One way of compiling the workspace: a choice of features and the platform to compile for. A derive is unused only if it is unused in all of them.
 _Avoid_: profile, build
 
 **Round**:

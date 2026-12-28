@@ -56,13 +56,24 @@ struct Args {
     #[arg(long)]
     no_default_features: bool,
 
+    /// Also compile for this platform, such as x86_64-pc-windows-msvc, so that uses under
+    /// `#[cfg(windows)]` and the like are seen. The target must be installed
+    /// (`rustup target add`). May be given more than once.
+    #[arg(long, value_name = "TRIPLE")]
+    target: Vec<String>,
+
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
 
     /// Print only the result.
-    #[arg(long, short)]
+    #[arg(long, short, conflicts_with = "verbose")]
     quiet: bool,
+
+    /// Also print the compiler errors that a round could not read. A round that cannot
+    /// read its errors has to guess, which takes more compiles; these are worth reporting.
+    #[arg(long, short)]
+    verbose: bool,
 }
 
 /// Set by Ctrl-C. The search stops before its next compile and the files are put back.
@@ -128,6 +139,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let request = configure::Request {
         features: args.features.clone(),
         no_default_features: args.no_default_features,
+        targets: args.target.clone(),
     };
     let baseline = configure::baseline(&workspace, &check, &request).map_err(|e| {
         format!("{e}. Run `cargo check --workspace --all-targets` to see the errors.")
@@ -135,7 +147,7 @@ fn run(args: &Args) -> Result<bool, String> {
     for why in &baseline.left_out {
         eprintln!("warning: {why}");
     }
-    let configurations: Vec<String> = baseline.checks.iter().map(|c| c.features.name()).collect();
+    let configurations: Vec<String> = baseline.checks.iter().map(Check::name).collect();
     if configurations.len() > 1 {
         note(format!(
             "compiling with {}",
@@ -170,7 +182,14 @@ fn run(args: &Args) -> Result<bool, String> {
     let mut tree = Tree::new(&workspace, baseline.checks.clone());
     let found = {
         let mut guarded = Guarded { tree: &mut tree };
-        let mut on_round = |round: &Round| note(describe(round));
+        let mut on_round = |round: &Round| {
+            note(describe(round));
+            if args.verbose {
+                for error in &round.unread {
+                    eprintln!("    not read: {error}");
+                }
+            }
+        };
         solve::search(&candidates, &mut guarded, &mut on_round)
     };
     let found = match found {
@@ -366,6 +385,7 @@ mod tests {
             errors: 2,
             step: Step::Restored,
             restored: 5,
+            unread: Vec::new(),
         };
         assert_eq!(
             describe(&round),
@@ -377,6 +397,7 @@ mod tests {
             errors: 0,
             step: Step::Compiled,
             restored: 0,
+            unread: Vec::new(),
         };
         assert_eq!(describe(&round), "round 4: 35 derives removed, compiles");
         let round = Round {
@@ -385,6 +406,7 @@ mod tests {
             errors: 1,
             step: Step::Restored,
             restored: 1,
+            unread: Vec::new(),
         };
         assert_eq!(
             describe(&round),

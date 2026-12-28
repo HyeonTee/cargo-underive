@@ -23,6 +23,8 @@ The search compiles in a list of check configurations, and a round succeeds only
 - A type whose conditions are only features, joined by `all` and `any`, is a candidate once the workspace compiled with all features. A type under any other condition (`not(...)`, a platform, a custom `cfg`) is still not a candidate.
 - A file counts as compiled when it was part of a target in at least one configuration.
 - A round stops at the first configuration that fails. Its errors decide what to restore.
+- `--target <TRIPLE>` adds the default features, and all features when the workspace has any, compiled for that platform. It may be repeated. Nothing is compiled for another platform without being asked: the target's standard library has to be installed, and a crate with C dependencies may not compile for it at all. (Added in 0.4.)
+- A type under a platform condition is still not a candidate, also when a target that the condition holds for is compiled. Deciding that needs the `cfg` values of each target.
 
 ## Alternatives considered
 
@@ -35,5 +37,5 @@ The search compiles in a list of check configurations, and a round succeeds only
 
 - A workspace with features takes about twice as long. A workspace without them is compiled as before.
 - A derive that is only used with a feature turned on is no longer reported.
-- A use under `not(feature = "x")` where `x` is on by default, or under a platform other than the one it runs on, is still not seen. The README says so.
+- A use under `not(feature = "x")` where `x` is on by default is not seen without `--no-default-features`, and a use under a platform condition is not seen without `--target` for a platform it holds on. The README says so.
 - Unused-import cleanup (ADR-0005) removes an import only when every configuration that compiles the file warns about it.

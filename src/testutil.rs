@@ -69,6 +69,7 @@ pub fn check(name: &str) -> crate::check::Check {
     crate::check::Check {
         root: fixture(name),
         features: crate::check::Features::Default,
+        target: None,
         target_dir: Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target/fixtures")

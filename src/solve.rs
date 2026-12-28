@@ -14,7 +14,7 @@
 //! that were restored from the first guess on are tried again on top of the result, until
 //! that finds nothing more.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::attribute::{self, Need};
 use crate::check::Diagnostic;
@@ -46,6 +46,9 @@ pub struct Round {
     pub step: Step,
     /// How many candidates the round restored.
     pub restored: usize,
+    /// The errors of a round that had to guess, each as one line: the precise reading
+    /// named no removed derive in them.
+    pub unread: Vec<String>,
 }
 
 pub struct Found {
@@ -67,6 +70,7 @@ pub fn search(
         on_round,
         rounds: 0,
         open: None,
+        failed: BTreeMap::new(),
     };
     let all: BTreeSet<DeriveId> = candidates.iter().map(|c| c.id).collect();
     let mut unused = if all.is_empty() {
@@ -100,6 +104,8 @@ struct Search<'a> {
     rounds: usize,
     /// What was removed, apart from the base, at the first round that had to guess.
     open: Option<BTreeSet<DeriveId>>,
+    /// The removed sets that did not compile, each with its errors.
+    failed: BTreeMap<BTreeSet<DeriveId>, Vec<Diagnostic>>,
 }
 
 impl Search<'_> {
@@ -114,30 +120,49 @@ impl Search<'_> {
     ) -> Result<BTreeSet<DeriveId>, BuildError> {
         loop {
             let removed: BTreeSet<DeriveId> = base.union(&trying).copied().collect();
-            let outcome = self.build.build(&removed)?;
-            self.rounds += 1;
+            // A set that did not compile before is not compiled again: its errors are known.
+            // That is not a round, and nothing is shown for it.
+            let known = self.failed.get(&removed).cloned();
+            let compiled = known.is_none();
+            let errors = match known {
+                Some(errors) => errors,
+                None => {
+                    let outcome = self.build.build(&removed)?;
+                    self.rounds += 1;
+                    if outcome.success {
+                        (self.on_round)(&Round {
+                            number: self.rounds,
+                            removed: removed.len(),
+                            errors: 0,
+                            step: Step::Compiled,
+                            restored: 0,
+                            unread: Vec::new(),
+                        });
+                        return Ok(trying);
+                    }
+                    self.failed.insert(removed.clone(), outcome.errors.clone());
+                    outcome.errors
+                }
+            };
             let mut round = Round {
                 number: self.rounds,
                 removed: removed.len(),
-                errors: outcome.errors.len(),
-                step: Step::Compiled,
+                errors: errors.len(),
+                step: Step::Restored,
                 restored: 0,
+                unread: Vec::new(),
             };
-            if outcome.success {
-                (self.on_round)(&round);
-                return Ok(trying);
-            }
 
-            let mut restore = self.named(&outcome.errors, &trying, attribute::attribute);
-            round.step = Step::Restored;
+            let mut restore = self.named(&errors, &trying, attribute::attribute);
             if restore.is_empty() {
-                restore = self.named(&outcome.errors, &trying, attribute::attribute_loosely);
+                restore = self.named(&errors, &trying, attribute::attribute_loosely);
                 round.step = Step::RestoredLoosely;
+                round.unread = errors.iter().map(one_line).collect();
                 self.open.get_or_insert_with(|| trying.clone());
             }
             if !restore.is_empty() {
                 round.restored = restore.len();
-                (self.on_round)(&round);
+                self.show(compiled, &round);
                 trying.retain(|id| !restore.contains(id));
                 if trying.is_empty() {
                     return Ok(trying);
@@ -149,11 +174,11 @@ impl Search<'_> {
             if trying.len() == 1 {
                 round.step = Step::Isolated;
                 round.restored = 1;
-                (self.on_round)(&round);
+                self.show(compiled, &round);
                 return Ok(BTreeSet::new());
             }
             round.step = Step::Split;
-            (self.on_round)(&round);
+            self.show(compiled, &round);
             // The ids are in source order, so each half keeps the derives of a type and of
             // a file together as far as it can.
             let second: BTreeSet<DeriveId> =
@@ -163,6 +188,13 @@ impl Search<'_> {
             let with_first: BTreeSet<DeriveId> = base.union(&unused).copied().collect();
             unused.extend(self.settle(&with_first, second)?);
             return Ok(unused);
+        }
+    }
+
+    /// Reports a round, unless nothing was compiled for it.
+    fn show(&mut self, compiled: bool, round: &Round) {
+        if compiled {
+            (self.on_round)(round);
         }
     }
 
@@ -202,6 +234,24 @@ impl Search<'_> {
         }
         named
     }
+}
+
+/// An error on one line: its code, its message and where it is.
+fn one_line(error: &Diagnostic) -> String {
+    let mut line = String::new();
+    if let Some(code) = error.code() {
+        line.push_str(code);
+        line.push_str(": ");
+    }
+    line.push_str(error.message.lines().next().unwrap_or(""));
+    if let Some(span) = error.spans.iter().find(|s| s.is_primary) {
+        line.push_str(&format!(
+            " ({}:{})",
+            span.file_name.display(),
+            span.line_start
+        ));
+    }
+    line
 }
 
 /// The trait and the traits its derive needs on the same type.
@@ -394,7 +444,11 @@ mod tests {
         let expected: BTreeSet<DeriveId> = (0..64).filter(|&n| n != 37).map(id).collect();
         assert_eq!(found.unused, expected);
         assert!(rounds.len() <= 2 * 6 + 2, "{} compiles", rounds.len());
-        assert!(rounds.iter().any(|r| r.step == Step::Isolated));
+        // A set that is known not to compile is not compiled again. That also settles 37
+        // itself, as the last one left in such a set.
+        let steps: Vec<Step> = rounds.iter().map(|r| r.step).collect();
+        assert!(!steps.contains(&Step::Isolated), "{steps:?}");
+        assert!(rounds.len() <= 10, "{} compiles", rounds.len());
     }
 
     #[test]
@@ -446,6 +500,10 @@ mod tests {
         };
         let (found, rounds, builds) = run(4, world);
         assert_eq!(found.unused, ids(&[0, 1, 2]));
+        // No set is compiled twice: the second look knows that 3 is used.
+        let distinct: BTreeSet<_> = builds.iter().collect();
+        assert_eq!(distinct.len(), builds.len(), "{builds:?}");
+        assert!(rounds.iter().any(|r| r.unread == ["no type here"]));
         // The first search ends with 1 and 2; the second look adds 0.
         assert!(builds.contains(&ids(&[1, 2])));
         assert!(rounds.len() <= 10, "{} compiles", rounds.len());

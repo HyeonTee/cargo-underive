@@ -43,6 +43,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # For the test of `--target`, which is skipped where no second target is installed.
+      - run: rustup target add x86_64-pc-windows-gnu
       - name: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: test

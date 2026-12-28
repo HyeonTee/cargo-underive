@@ -38,8 +38,10 @@ cargo underive --allow-dirty    run with uncommitted changes, or outside git
 cargo underive --manifest-path <PATH>
 cargo underive --features <LIST>        also compile with these features
 cargo underive --no-default-features    also compile without the default features
+cargo underive --target <TRIPLE>        also compile for this platform
 cargo underive --json           print the result as JSON
 cargo underive --quiet          print only the result
+cargo underive --verbose        also print the compiler errors it could not read
 ```
 
 The exit code is 0 when nothing is unused or `--fix` removed it, 1 when unused derives were reported, and 2 on an error.
@@ -58,10 +60,12 @@ The source files are edited in place while it runs. Without `--fix` they are put
 
 A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 
+Code for another platform is not compiled, so a derive that only `#[cfg(windows)]` code uses is reported when you run it on Linux. If the workspace has such code, name the platforms: `cargo underive --target x86_64-pc-windows-msvc`. The target has to be installed (`rustup target add`).
+
 It leaves alone what those compiles cannot answer for:
 
 - code under a `#[cfg(...)]` that asks for more than `test` and features, such as `#[cfg(windows)]` or `#[cfg(not(feature = "std"))]`, and files that are not part of any target;
-- a use under such a condition when it does not hold in any of the compiles. Code for another platform is not compiled, so a derive that only that code uses is reported;
+- a use under such a condition when it does not hold in any of the compiles;
 - derives inside macros and behind `cfg_attr`;
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
 

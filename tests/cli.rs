@@ -323,6 +323,76 @@ fn public_types_of_a_package_without_a_library_are_examined() {
     assert!(binary.stdout.contains("Public"), "{}", binary.stdout);
 }
 
+/// A platform other than the one the tests run on, if its standard library is installed.
+fn another_platform() -> Option<(&'static str, &'static str)> {
+    let (target, condition) = if cfg!(windows) {
+        ("x86_64-unknown-linux-gnu", "unix")
+    } else {
+        ("x86_64-pc-windows-gnu", "windows")
+    };
+    let output = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()?;
+    let libdir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    (output.status.success() && libdir.is_dir()).then_some((target, condition))
+}
+
+#[test]
+fn a_target_shows_the_uses_of_another_platform() {
+    let Some((target, condition)) = another_platform() else {
+        eprintln!("skipped: no second target is installed");
+        return;
+    };
+    // `Clone` is only used by code for the other platform.
+    let copy = Copy::of("basic", "target");
+    let source = format!(
+        "#![allow(dead_code)]
+#[derive(Clone, Hash)]
+pub struct Plain(u8);
+
+#[cfg({condition})]
+pub fn copy(plain: &Plain) -> Plain {{
+    plain.clone()
+}}
+"
+    );
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+
+    let here = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(here.code, 1, "{}", here.stderr);
+    assert!(
+        here.stdout.contains("Plain  Clone, Hash"),
+        "{}",
+        here.stdout
+    );
+
+    let both = copy.underive(&["--allow-dirty", "--target", target]);
+    assert_eq!(both.code, 1, "{}", both.stderr);
+    assert!(
+        both.stderr.contains(&format!(
+            "compiling with default features, and with default features for {target}\n"
+        )),
+        "{}",
+        both.stderr
+    );
+    assert!(both.stdout.contains("Plain  Hash\n"), "{}", both.stdout);
+    assert!(!both.stdout.contains("Clone"), "{}", both.stdout);
+}
+
+#[test]
+fn a_target_that_is_not_installed_is_an_error() {
+    let copy = Copy::of("basic", "no-target");
+    let run = copy.underive(&["--allow-dirty", "--target", "no-such-target"]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr
+            .contains("does not compile as it is with default features for no-such-target"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn a_tree_outside_git_is_refused() {
     let copy = Copy::of("basic", "no-git");

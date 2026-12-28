@@ -35,6 +35,9 @@ pub struct Span {
     pub byte_start: usize,
     #[serde(default)]
     pub byte_end: usize,
+    /// Counted from 1.
+    #[serde(default)]
+    pub line_start: usize,
     pub is_primary: bool,
     pub label: Option<String>,
     /// The text the compiler proposes to put in place of the span.
@@ -167,6 +170,8 @@ pub struct Check {
     /// The directory of the workspace's `Cargo.toml`.
     pub root: PathBuf,
     pub features: Features,
+    /// The platform to compile for, as a target triple. `None` is the one cargo runs on.
+    pub target: Option<String>,
     /// Where cargo puts its output. `None` is the workspace's own target directory.
     pub target_dir: Option<PathBuf>,
     /// The cargo-underive binary, to run as the compiler wrapper of the workspace's crates
@@ -185,6 +190,7 @@ impl Check {
         Check {
             root: root.into(),
             features: Features::Default,
+            target: None,
             target_dir: None,
             lint_cap: None,
             sources: None,
@@ -192,6 +198,14 @@ impl Check {
     }
 
     /// Compiles every target of every member once.
+    /// For messages: the features, and the target when it is not the one cargo runs on.
+    pub fn name(&self) -> String {
+        match &self.target {
+            Some(target) => format!("{} for {target}", self.features.name()),
+            None => self.features.name(),
+        }
+    }
+
     pub fn run(&self) -> Result<Outcome, CheckError> {
         // cargo sets `CARGO` for a subcommand, which keeps the toolchain the user picked.
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -202,6 +216,9 @@ impl Check {
             .arg("--message-format=json")
             .args(self.features.args())
             .stdin(Stdio::null());
+        if let Some(target) = &self.target {
+            command.arg("--target").arg(target);
+        }
         if let Some(dir) = &self.target_dir {
             command.arg("--target-dir").arg(dir);
         }
