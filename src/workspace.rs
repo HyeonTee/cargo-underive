@@ -249,6 +249,40 @@ impl std::fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// Compiles after source files of the packages with the given manifests were written.
+///
+/// cargo decides by modification time whether a file changed. On a file system that keeps
+/// whole seconds, an edit right after a compile can look older than it is, and cargo would
+/// then answer for the source as it was before the edit. So when cargo says it took one of
+/// the packages from its cache, `touch` writes the files again a second later, and a second
+/// such answer is an error.
+pub fn run_after_edit(
+    check: &Check,
+    manifests: &BTreeSet<&PathBuf>,
+    touch: &mut dyn FnMut() -> Result<(), BuildError>,
+) -> Result<Outcome, BuildError> {
+    // A package with an error is never taken from the cache.
+    let stale = |outcome: &Outcome| {
+        let from_cache = |manifest: &&&PathBuf| !outcome.rebuilt.contains(**manifest);
+        manifests
+            .iter()
+            .find(from_cache)
+            .filter(|_| outcome.success)
+            .map(|m| (*m).clone())
+    };
+    let outcome = check.run().map_err(BuildError::Check)?;
+    if stale(&outcome).is_none() {
+        return Ok(outcome);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    touch()?;
+    let outcome = check.run().map_err(BuildError::Check)?;
+    match stale(&outcome) {
+        None => Ok(outcome),
+        Some(manifest) => Err(BuildError::Stale(manifest)),
+    }
+}
+
 /// The workspace's files on disk (ADR-0004). It writes them with derives removed, compiles,
 /// and writes the original content back when it is dropped.
 pub struct Tree<'w> {
@@ -305,19 +339,6 @@ impl<'w> Tree<'w> {
         Ok(())
     }
 
-    /// The package that cargo took from its cache although one of `written` is its source.
-    fn stale(&self, written: &[usize], outcome: &Outcome) -> Option<PathBuf> {
-        if !outcome.success {
-            // A package with an error is never taken from the cache.
-            return None;
-        }
-        written
-            .iter()
-            .map(|&index| &self.workspace.files[index].manifest)
-            .find(|manifest| !outcome.rebuilt.contains(*manifest))
-            .cloned()
-    }
-
     /// Writes the original content back.
     pub fn restore(&mut self) -> Result<(), BuildError> {
         self.write(&BTreeSet::new()).map(|_| ())
@@ -334,20 +355,11 @@ impl<'w> Tree<'w> {
 impl Build for Tree<'_> {
     fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
         let written = self.write(removed)?;
-        let outcome = self.check.run().map_err(BuildError::Check)?;
-        // cargo decides by modification time whether a file changed. On a file system that
-        // keeps whole seconds, an edit right after a compile can look older than it is, and
-        // cargo would then answer for the source as it was before the edit.
-        if self.stale(&written, &outcome).is_none() {
-            return Ok(outcome);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        self.touch(&written)?;
-        let outcome = self.check.run().map_err(BuildError::Check)?;
-        match self.stale(&written, &outcome) {
-            None => Ok(outcome),
-            Some(manifest) => Err(BuildError::Stale(manifest)),
-        }
+        let manifests: BTreeSet<&PathBuf> = written
+            .iter()
+            .map(|&index| &self.workspace.files[index].manifest)
+            .collect();
+        run_after_edit(&self.check, &manifests, &mut || self.touch(&written))
     }
 }
 

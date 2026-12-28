@@ -73,6 +73,7 @@ pub fn check(name: &str) -> crate::check::Check {
                 .join("target/fixtures")
                 .join(name),
         ),
+        lint_cap: None,
     }
 }
 

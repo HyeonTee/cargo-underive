@@ -59,9 +59,9 @@ It leaves alone what one compile cannot answer for:
 - derives inside macros and behind `cfg_attr`;
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
 
-After `--fix`, an import that only a removed derive used (`use serde::Serialize;`) is left behind, and `cargo check` warns about it.
+`--fix` also removes the imports that the removed derives leave unused, such as `use serde::Serialize;`. An import that was unused before is not touched.
 
-Where warnings are errors (`RUSTFLAGS="-D warnings"`, `#![deny(warnings)]`), that leftover import fails the compile, and the derives that leave one behind are kept as if they were used. Run it without denied warnings to find them.
+Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do not get in the way: while it compiles, the lints of the workspace's crates are capped at warnings.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md).
 

@@ -1,4 +1,4 @@
-//! Compiles the workspace with `cargo check` and collects the compiler's errors.
+//! Compiles the workspace with `cargo check` and collects what the compiler says.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -8,10 +8,11 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 /// One message of the compiler, as `--message-format=json` gives it. Only the fields that
-/// attribution reads are kept.
+/// are read somewhere are kept.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Diagnostic {
     pub message: String,
+    pub code: Option<Code>,
     pub level: String,
     #[serde(default)]
     pub spans: Vec<Span>,
@@ -20,11 +21,26 @@ pub struct Diagnostic {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Code {
+    /// An error number such as `E0277`, or the name of a lint such as `unused_imports`.
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Span {
     /// Absolute once [`Check::run`] returns it.
     pub file_name: PathBuf,
+    /// The bytes of the file that the span covers.
+    #[serde(default)]
+    pub byte_start: usize,
+    #[serde(default)]
+    pub byte_end: usize,
     pub is_primary: bool,
     pub label: Option<String>,
+    /// The text the compiler proposes to put in place of the span.
+    pub suggested_replacement: Option<String>,
+    /// `MachineApplicable` when the proposal can be applied without a person looking at it.
+    pub suggestion_applicability: Option<String>,
     #[serde(default)]
     pub text: Vec<SpanText>,
 }
@@ -39,6 +55,11 @@ pub struct SpanText {
 }
 
 impl Diagnostic {
+    /// The error number or the lint name.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_ref().map(|c| c.code.as_str())
+    }
+
     /// This diagnostic and everything below it, parents first.
     pub fn with_children(&self) -> Vec<&Diagnostic> {
         let mut all = vec![self];
@@ -72,6 +93,8 @@ pub struct Outcome {
     pub success: bool,
     /// The compiler's errors, in the order cargo printed them.
     pub errors: Vec<Diagnostic>,
+    /// The compiler's warnings about imports that nothing uses.
+    pub unused_imports: Vec<Diagnostic>,
     /// The source files that went into the targets that compiled, as the compiler's
     /// dependency files list them. A file of the workspace that is missing here was not
     /// part of any target, or sits behind a `#[cfg]` that was off.
@@ -107,13 +130,20 @@ pub struct Check {
     pub root: PathBuf,
     /// Where cargo puts its output. `None` is the workspace's own target directory.
     pub target_dir: Option<PathBuf>,
+    /// The cargo-underive binary, to run as the compiler wrapper of the workspace's crates
+    /// so that a denied lint stays a warning (ADR-0005). `None` compiles as cargo would.
+    pub lint_cap: Option<PathBuf>,
 }
+
+/// Tells the cargo-underive binary that it was started as the compiler wrapper.
+pub const WRAPPER_ENV: &str = "CARGO_UNDERIVE_RUSTC_WRAPPER";
 
 impl Check {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Check {
             root: root.into(),
             target_dir: None,
+            lint_cap: None,
         }
     }
 
@@ -130,15 +160,24 @@ impl Check {
         if let Some(dir) = &self.target_dir {
             command.arg("--target-dir").arg(dir);
         }
+        // A wrapper the user has set stays in charge: two cannot be chained.
+        if let Some(wrapper) = &self.lint_cap
+            && std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
+        {
+            command
+                .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+                .env(WRAPPER_ENV, "1");
+        }
         let output = command.output().map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let Parsed {
             mut errors,
+            mut unused_imports,
             artifacts,
             rebuilt,
         } = parse(&stdout);
-        for error in &mut errors {
-            make_absolute(error, &self.root);
+        for diagnostic in errors.iter_mut().chain(&mut unused_imports) {
+            make_absolute(diagnostic, &self.root);
         }
         let mut compiled = BTreeSet::new();
         for artifact in &artifacts {
@@ -159,6 +198,7 @@ impl Check {
         Ok(Outcome {
             success,
             errors,
+            unused_imports,
             compiled,
             rebuilt,
         })
@@ -179,6 +219,7 @@ fn parse(stdout: &str) -> Parsed {
         fresh: Option<bool>,
     }
     let mut errors = Vec::new();
+    let mut unused_imports = Vec::new();
     let mut artifacts = Vec::new();
     let mut rebuilt = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -202,12 +243,18 @@ fn parse(stdout: &str) -> Parsed {
         let Ok(diagnostic) = serde_json::from_value::<Diagnostic>(message) else {
             continue;
         };
-        if diagnostic.level == "error" && seen.insert(rendered) {
+        if !seen.insert(rendered) {
+            continue;
+        }
+        if diagnostic.level == "error" {
             errors.push(diagnostic);
+        } else if diagnostic.level == "warning" && diagnostic.code() == Some("unused_imports") {
+            unused_imports.push(diagnostic);
         }
     }
     Parsed {
         errors,
+        unused_imports,
         artifacts,
         rebuilt,
     }
@@ -215,6 +262,7 @@ fn parse(stdout: &str) -> Parsed {
 
 struct Parsed {
     errors: Vec<Diagnostic>,
+    unused_imports: Vec<Diagnostic>,
     /// The files of every artifact, fresh or not.
     artifacts: Vec<PathBuf>,
     rebuilt: BTreeSet<PathBuf>,
@@ -262,7 +310,9 @@ mod tests {
             "\n",
             r#"{"reason":"compiler-artifact","filenames":[],"manifest_path":"/dep/Cargo.toml","fresh":true}"#,
             "\n",
-            r#"{"reason":"compiler-message","message":{"message":"unused variable","code":null,"level":"warning","spans":[],"children":[]}}"#,
+            r#"{"reason":"compiler-message","message":{"message":"unused variable","code":{"code":"unused_variables"},"level":"warning","spans":[],"children":[]}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"message":"unused import: `x::Y`","code":{"code":"unused_imports"},"level":"warning","spans":[],"children":[]}}"#,
             "\n",
             r#"{"reason":"compiler-message","message":{"message":"the trait bound `A: Clone` is not satisfied","code":{"code":"E0277","explanation":null},"level":"error","spans":[{"file_name":"src/lib.rs","byte_start":1,"byte_end":2,"line_start":3,"line_end":3,"column_start":5,"column_end":6,"is_primary":true,"text":[{"text":"    a.clone()","highlight_start":5,"highlight_end":6}],"label":"here","suggested_replacement":null,"expansion":null}],"children":[{"message":"consider this","code":null,"level":"help","spans":[],"children":[],"rendered":null}],"rendered":"error..."}}"#,
             "\n",
@@ -272,9 +322,17 @@ mod tests {
         );
         let Parsed {
             errors,
+            unused_imports,
             artifacts,
             rebuilt,
         } = parse(stdout);
+        assert_eq!(unused_imports.len(), 1);
+        assert_eq!(unused_imports[0].message, "unused import: `x::Y`");
+        assert_eq!(errors[0].code(), Some("E0277"));
+        assert_eq!(
+            (errors[0].spans[0].byte_start, errors[0].spans[0].byte_end),
+            (1, 2)
+        );
         assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libx-1a.rmeta")]);
         assert_eq!(rebuilt, BTreeSet::from([PathBuf::from("/w/Cargo.toml")]));
         assert_eq!(errors.len(), 1);

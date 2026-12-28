@@ -3,6 +3,7 @@
 mod attribute;
 mod check;
 mod edit;
+mod imports;
 mod report;
 mod scan;
 mod solve;
@@ -54,6 +55,9 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// What the run found, as an exit code: 0 for nothing unused or fixed, 1 for unused derives
 /// that were only reported, 2 for an error.
 fn main() -> ExitCode {
+    if std::env::var_os(check::WRAPPER_ENV).is_some() {
+        return compile_with_capped_lints();
+    }
     // cargo runs `cargo-underive underive ...`.
     let mut argv: Vec<_> = std::env::args_os().collect();
     if argv.get(1).is_some_and(|arg| arg == "underive") {
@@ -101,7 +105,10 @@ fn run(args: &Args) -> Result<bool, String> {
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)).map_err(|e| e.to_string())?;
 
     note("checking the workspace as it is".to_owned());
-    let check = Check::new(&workspace.root);
+    let check = Check {
+        lint_cap: std::env::current_exe().ok(),
+        ..Check::new(&workspace.root)
+    };
     let baseline = check.run().map_err(|e| e.to_string())?;
     if !baseline.success {
         let first = baseline.errors.first().map_or("", |e| e.message.as_str());
@@ -123,7 +130,8 @@ fn run(args: &Args) -> Result<bool, String> {
         files.len()
     ));
 
-    let mut tree = Tree::new(&workspace, check);
+    let known_imports = imports::keys(&baseline.unused_imports);
+    let mut tree = Tree::new(&workspace, check.clone());
     let found = {
         let mut guarded = Guarded { tree: &mut tree };
         let mut on_round = |round: &Round| note(describe(round));
@@ -148,8 +156,15 @@ fn run(args: &Args) -> Result<bool, String> {
         .iter()
         .filter(|c| found.unused.contains(&c.id))
         .collect();
+    let mut imports_removed = 0;
     if args.fix {
         tree.keep(&found.unused).map_err(|e| e.to_string())?;
+        if !unused.is_empty() {
+            note("removing the imports that are left unused".to_owned());
+            let edited: BTreeSet<usize> = found.unused.iter().map(|id| id.file).collect();
+            imports_removed = imports::clean(&check, &workspace, &edited, &known_imports)
+                .map_err(|e| format!("the derives are removed, but not the unused imports: {e}"))?;
+        }
     } else {
         tree.restore()
             .map_err(|e| format!("the source files could not be put back: {e}"))?;
@@ -170,16 +185,49 @@ fn run(args: &Args) -> Result<bool, String> {
         "{}",
         report::summary(unused.len(), candidates.len(), args.fix)
     );
-    if !unused.is_empty() && !args.quiet {
-        if args.fix {
-            eprintln!(
-                "an import that only a removed derive used is now unused; `cargo check` shows it"
-            );
+    if imports_removed > 0 {
+        let imports = if imports_removed == 1 {
+            "import"
         } else {
-            eprintln!("run `cargo underive --fix` to remove them");
-        }
+            "imports"
+        };
+        println!("removed {imports_removed} {imports} that were left unused");
+    }
+    if !unused.is_empty() && !args.fix && !args.quiet {
+        eprintln!("run `cargo underive --fix` to remove them");
     }
     Ok(!unused.is_empty())
+}
+
+/// The other way this binary runs (ADR-0005): cargo starts it in place of the compiler for
+/// the crates of the workspace, as `cargo-underive <rustc> <arguments>`. It runs the
+/// compiler with the lints capped at warnings, so that `#![deny(warnings)]` or
+/// `-D warnings` does not turn the import a removed derive leaves unused into an error.
+fn compile_with_capped_lints() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let Some(rustc) = args.next() else {
+        eprintln!(
+            "error: {} is set, but no compiler was given",
+            check::WRAPPER_ENV
+        );
+        return ExitCode::from(2);
+    };
+    let args: Vec<_> = args.collect();
+    let mut command = Command::new(rustc);
+    command.args(&args);
+    if !args
+        .iter()
+        .any(|arg| arg.to_string_lossy().starts_with("--cap-lints"))
+    {
+        command.args(["--cap-lints", "warn"]);
+    }
+    match command.status() {
+        Ok(status) => ExitCode::from(status.code().map_or(1, |code| code as u8)),
+        Err(e) => {
+            eprintln!("error: could not run the compiler: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// The rule of `cargo fix` (ADR-0004): with a clean tree, `git checkout` undoes anything

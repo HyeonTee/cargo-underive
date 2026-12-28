@@ -271,6 +271,7 @@ mod tests {
     fn diagnostic(message: &str) -> Diagnostic {
         Diagnostic {
             message: message.to_owned(),
+            code: None,
             level: "error".into(),
             spans: Vec::new(),
             children: Vec::new(),
@@ -288,6 +289,7 @@ mod tests {
                 highlight_start: line[..start].chars().count() + 1,
                 highlight_end: line[..start + highlighted.len()].chars().count() + 1,
             }],
+            ..Span::default()
         }
     }
 

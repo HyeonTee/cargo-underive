@@ -159,6 +159,78 @@ fn fix_removes_the_unused_derives_and_a_second_run_finds_none() {
 }
 
 #[test]
+fn fix_removes_the_imports_that_are_left_unused() {
+    let copy = Copy::of("imports", "imports-fix");
+    let fixed = copy.read("fixed/src/lib.rs");
+    let run = copy.underive(&["--fix", "--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .ends_with("removed 3 of 6 derives\nremoved 2 imports that were left unused\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(copy.read("src/lib.rs"), fixed);
+}
+
+#[test]
+fn denied_warnings_do_not_hide_an_unused_derive() {
+    // The fixture has `#![deny(warnings)]` and an unused import, so it does not pass a
+    // plain `cargo check`, and removing its derives leaves more imports unused.
+    let copy = Copy::of("imports", "imports-report");
+    let before = copy.read("src/lib.rs");
+    let run = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/lib.rs:14  Wire  Deserialize
+src/lib.rs:24  Key   Eq, Hash
+
+3 of 6 derives can be removed
+"
+    );
+    assert_eq!(copy.read("src/lib.rs"), before);
+}
+
+#[test]
+fn an_import_that_another_target_still_uses_is_kept() {
+    // Without the derive, `Debug` is unused in the library and still used by its tests,
+    // through `use super::*`. Removing the import would break the test target, so the file
+    // gets its imports back: `Hash` too, since the cleanup is undone a file at a time.
+    let copy = Copy::of("basic", "imports-kept");
+    let source = "\
+#![allow(dead_code)]
+use std::fmt::Debug;
+use std::hash::Hash;
+
+#[derive(Debug, Hash)]
+pub struct Plain(u8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(value: impl Debug) -> String {
+        format!(\"{value:?}\")
+    }
+}
+";
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+    let run = copy.underive(&["--fix", "--allow-dirty", "--quiet"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        copy.read("src/lib.rs"),
+        source.replace("#[derive(Debug, Hash)]\n", "")
+    );
+    assert!(
+        run.stdout.ends_with("removed 2 of 2 derives\n"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_tree_outside_git_is_refused() {
     let copy = Copy::of("basic", "no-git");
     let before = copy.read("src/lib.rs");

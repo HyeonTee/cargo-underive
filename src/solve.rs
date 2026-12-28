@@ -232,6 +232,7 @@ mod tests {
     fn error(message: String) -> Diagnostic {
         Diagnostic {
             message,
+            code: None,
             level: "error".into(),
             spans: Vec::new(),
             children: Vec::new(),
@@ -253,6 +254,7 @@ mod tests {
                 errors,
                 compiled: BTreeSet::new(),
                 rebuilt: BTreeSet::new(),
+                unused_imports: Vec::new(),
             })
         }
     }
@@ -455,8 +457,7 @@ mod tests {
                 help.spans.push(crate::check::Span {
                     file_name: "/w/src/a.rs".into(),
                     is_primary: true,
-                    label: None,
-                    text: Vec::new(),
+                    ..Default::default()
                 });
                 let mut e = error("the trait bound `Wire: Clone` is not satisfied".into());
                 e.children.push(help);
@@ -571,8 +572,10 @@ mod tests {
         fixture_workspace: "workspace",
     }
 
+    /// `imports` is left out: it only compiles with the lints capped, which takes the
+    /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
-    fn every_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 13);
+    fn every_other_fixture_has_a_test() {
+        assert_eq!(testutil::fixtures().len(), 14);
     }
 }

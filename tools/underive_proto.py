@@ -20,7 +20,9 @@ STD = {'Debug', 'Clone', 'Copy', 'PartialEq', 'Eq', 'PartialOrd', 'Ord', 'Hash',
 SERDE = {'Serialize', 'Deserialize'}
 CAND = STD | SERDE
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENV = dict(os.environ, CARGO_TARGET_DIR=os.path.join(REPO, 'target', 'proto'))
+# The lints are capped as the real tool caps them (ADR-0005), so that a fixture with
+# `#![deny(warnings)]` compiles once a derive is gone and its import is left unused.
+ENV = dict(os.environ, CARGO_TARGET_DIR=os.path.join(REPO, 'target', 'proto'), RUSTFLAGS='--cap-lints warn')
 
 
 def last(path):
