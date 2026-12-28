@@ -10,10 +10,12 @@ homepage = "https://github.com/HyeonTee/cargo-underive"
 readme = "README.md"
 keywords = ["cargo", "subcommand", "derive", "unused", "lint"]
 categories = ["development-tools::cargo-plugins"]
-exclude = ["/docs", "/tests/fixtures"]
+exclude = ["/docs", "/tests/fixtures", "/tests/diagnostics", "/tools"]
 
 [dependencies]
 proc-macro2 = { version = "1.0.112", default-features = false, features = ["span-locations"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 syn = { version = "3.0.10", default-features = false, features = ["parsing", "full", "visit"] }
 
 [lints.rust]

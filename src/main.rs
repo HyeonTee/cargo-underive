@@ -1,4 +1,8 @@
 #[allow(dead_code, reason = "used once the search is written")]
+mod attribute;
+#[allow(dead_code, reason = "used once the search is written")]
+mod check;
+#[allow(dead_code, reason = "used once the search is written")]
 mod edit;
 #[allow(dead_code, reason = "used once the search is written")]
 mod scan;

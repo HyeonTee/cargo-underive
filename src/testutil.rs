@@ -58,3 +58,84 @@ pub fn unused(fixture: &Path) -> Vec<(String, String, String)> {
         })
         .collect()
 }
+
+/// A check of one fixture, as it is in the repository.
+pub fn check(name: &str) -> crate::check::Check {
+    crate::check::Check {
+        root: fixture(name),
+        target_dir: Some(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target/fixtures")
+                .join(name),
+        ),
+    }
+}
+
+/// A copy of one fixture that a test may edit, at `target/work/<label>`.
+///
+/// Each test passes its own label. cargo gives a workspace the same build files wherever
+/// it is, so two copies must not share a target directory. The copy keeps its own between
+/// runs, which saves building the fixture's dependencies again.
+pub fn copy_of(name: &str, label: &str) -> PathBuf {
+    let copy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/work")
+        .join(label);
+    if copy.exists() {
+        for entry in std::fs::read_dir(&copy).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != "target" {
+                    std::fs::remove_dir_all(&path).unwrap();
+                }
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+    copy_dir(&fixture(name), &copy);
+    copy
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            if path.file_name().unwrap() != "target" {
+                copy_dir(&path, &target);
+            }
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+/// A directory outside the repository that is deleted when the value is dropped.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unique = format!(
+            "cargo-underive-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The same path the compiler reports, also where the temporary directory is a link.
+        TempDir(dir.canonicalize().unwrap())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
