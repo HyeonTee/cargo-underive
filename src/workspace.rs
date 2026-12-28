@@ -295,18 +295,27 @@ impl std::fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
-/// Compiles after source files of the packages with the given manifests were written.
+/// Compiles after source files were written. `edited` has each written file with the
+/// manifest of its package.
 ///
 /// cargo decides by modification time whether a file changed. On a file system that keeps
 /// whole seconds, an edit right after a compile can look older than it is, and cargo would
 /// then answer for the source as it was before the edit. So when cargo says it took one of
 /// the packages from its cache, `touch` writes the files again a second later, and a second
 /// such answer is an error.
+///
+/// A file that this configuration does not compile is no reason to expect a rebuild: with
+/// a feature off, cargo is right to take the package from its cache.
 pub fn run_after_edit(
     check: &Check,
-    manifests: &BTreeSet<&PathBuf>,
+    edited: &[(&PathBuf, &PathBuf)],
     touch: &mut dyn FnMut() -> Result<(), BuildError>,
 ) -> Result<Outcome, BuildError> {
+    let manifests: BTreeSet<&PathBuf> = edited
+        .iter()
+        .filter(|(file, _)| check.sources.as_ref().is_none_or(|s| s.contains(*file)))
+        .map(|(_, manifest)| *manifest)
+        .collect();
     // A package with an error is never taken from the cache.
     let stale = |outcome: &Outcome| {
         let from_cache = |manifest: &&&PathBuf| !outcome.rebuilt.contains(**manifest);
@@ -336,12 +345,12 @@ pub fn run_after_edit(
 /// round compiles every configuration again anyway.
 pub fn run_all_after_edit(
     checks: &[Check],
-    manifests: &BTreeSet<&PathBuf>,
+    edited: &[(&PathBuf, &PathBuf)],
     touch: &mut dyn FnMut() -> Result<(), BuildError>,
 ) -> Result<Outcome, BuildError> {
     let mut last = None;
     for check in checks {
-        let outcome = run_after_edit(check, manifests, touch)?;
+        let outcome = run_after_edit(check, edited, touch)?;
         if !outcome.success {
             return Ok(outcome);
         }
@@ -424,11 +433,12 @@ impl<'w> Tree<'w> {
 impl Build for Tree<'_> {
     fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
         let written = self.write(removed)?;
-        let manifests: BTreeSet<&PathBuf> = written
+        let files = &self.workspace.files;
+        let edited: Vec<(&PathBuf, &PathBuf)> = written
             .iter()
-            .map(|&index| &self.workspace.files[index].manifest)
+            .map(|&index| (&files[index].path, &files[index].manifest))
             .collect();
-        run_all_after_edit(&self.checks, &manifests, &mut || self.touch(&written))
+        run_all_after_edit(&self.checks, &edited, &mut || self.touch(&written))
     }
 }
 
@@ -578,6 +588,26 @@ mod tests {
         let before = library.candidates(&all_files(&library)).len();
         let after = binary.candidates(&all_files(&binary)).len();
         assert!(after > before, "{after} candidates, {before} before");
+    }
+
+    #[test]
+    fn an_edit_that_a_configuration_does_not_compile_is_not_a_stale_cache() {
+        // `src/gated.rs` is only part of the crate with the feature on. After an edit to
+        // it alone, the compile with the default features has nothing to rebuild.
+        let copy = testutil::copy_of("features", "workspace-gated");
+        let workspace = Workspace::load(&copy).unwrap();
+        let request = crate::configure::Request::default();
+        let baseline =
+            crate::configure::baseline(&workspace, &Check::new(&copy), &request).unwrap();
+        let gated: BTreeSet<DeriveId> = workspace
+            .candidates(&baseline.seen)
+            .iter()
+            .filter(|c| c.file.ends_with("gated.rs") && c.tr == Trait::Hash)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(gated.len(), 1);
+        let mut tree = Tree::new(&workspace, baseline.checks.clone());
+        assert!(tree.build(&gated).unwrap().success);
     }
 
     #[test]

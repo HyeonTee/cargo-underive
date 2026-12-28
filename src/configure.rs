@@ -62,13 +62,14 @@ pub fn baseline(
         left_out: Vec::new(),
     };
     for (features, required) in wanted {
-        let check = Check {
+        let mut check = Check {
             features,
             ..base.clone()
         };
         let name = check.features.name();
         let failure = match check.run() {
             Ok(outcome) if outcome.success => {
+                check.sources = Some(outcome.compiled.clone());
                 baseline.seen.compiled.extend(outcome.compiled);
                 baseline.seen.all_features |= check.features == Features::All;
                 baseline

@@ -169,6 +169,9 @@ pub struct Check {
     /// The cargo-underive binary, to run as the compiler wrapper of the workspace's crates
     /// so that a denied lint stays a warning (ADR-0005). `None` compiles as cargo would.
     pub lint_cap: Option<PathBuf>,
+    /// The files this configuration compiles, once a compile has told. A file that is only
+    /// part of the crate with a feature on is not in the set of a compile without it.
+    pub sources: Option<BTreeSet<PathBuf>>,
 }
 
 /// Tells the cargo-underive binary that it was started as the compiler wrapper.
@@ -181,6 +184,7 @@ impl Check {
             features: Features::Default,
             target_dir: None,
             lint_cap: None,
+            sources: None,
         }
     }
 

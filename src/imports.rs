@@ -185,16 +185,16 @@ pub fn clean(
     }
 
     while !cleaned.is_empty() {
-        let manifests: BTreeSet<&PathBuf> = cleaned
-            .values()
-            .map(|(index, _, _)| &workspace.files[*index].manifest)
+        let edited: Vec<(&PathBuf, &PathBuf)> = cleaned
+            .iter()
+            .map(|(path, (index, _, _))| (path, &workspace.files[*index].manifest))
             .collect();
         let mut touch = || {
             cleaned
                 .iter()
                 .try_for_each(|(path, (_, _, after))| write(path, after))
         };
-        let verified = workspace::run_all_after_edit(checks, &manifests, &mut touch)?;
+        let verified = workspace::run_all_after_edit(checks, &edited, &mut touch)?;
         if verified.success {
             break;
         }
