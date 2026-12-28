@@ -15,9 +15,10 @@ Errors are read to find what to restore, and the reading is never trusted to be 
 
 - Attribution takes an error and returns pairs of (type name, trait name), from the message, the child notes and the span labels. The compiler's own `consider annotating ... with #[derive(...)]` help is used first, then the known message shapes for each error code.
 - A pair restores a candidate only if that candidate was removed in this search. Attribution can never add a derive the source did not have.
-- Types are matched by their last path segment, without generic arguments. If several types in the workspace share that name, the candidate is restored on all of them.
+- Types are matched by their last path segment, without generic arguments. If several types in the workspace share that name, the error's spans often show the file that defines the one it means (the place of the suggested `#[derive]`, or a span on `struct Name`), and only the candidate in that file is restored. When the error shows no such file, the candidate is restored on all of them.
 - Traits are matched by their last path segment.
 - If a round has errors but restores nothing, the search switches to bisection: it restores half of the removed candidates and compiles again, and continues until the used ones are isolated. Restoring every candidate gives back the original source, which compiles, so the search always ends.
+- A set of derives is reported as unused only after a compile without exactly that set has succeeded. Attribution decides how many compiles the search takes, never what it reports.
 - When in doubt, restore. Reporting a used derive as unused breaks the user's build after `--fix`; keeping an unused derive only makes the report shorter.
 
 ## Alternatives considered
@@ -29,5 +30,5 @@ Errors are read to find what to restore, and the reading is never trusted to be 
 ## Consequences
 
 - A new compiler version can change a message so that it is no longer attributed. The result stays correct, because of bisection, and the search gets slower. CI runs the fixtures against the stable, beta and nightly compilers so that this is noticed before users see it.
-- Two types with the same name in different modules are restored together. An unused derive on one of them can be missed.
+- Two types with the same name are restored together when the error does not show which one it means. An unused derive on one of them can then be missed.
 - The message shapes live in one module (`attribute`), each with a test that feeds it a recorded diagnostic.

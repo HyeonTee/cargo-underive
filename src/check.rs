@@ -1,5 +1,6 @@
 //! Compiles the workspace with `cargo check` and collects the compiler's errors.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,6 +85,10 @@ pub struct Outcome {
     pub success: bool,
     /// The compiler's errors, in the order cargo printed them.
     pub errors: Vec<Diagnostic>,
+    /// The source files that went into the targets that compiled, as the compiler's
+    /// dependency files list them. A file of the workspace that is missing here was not
+    /// part of any target, or sits behind a `#[cfg]` that was off.
+    pub compiled: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -137,9 +142,19 @@ impl Check {
         }
         let output = command.output().map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut errors = parse_errors(&stdout);
+        let (mut errors, artifacts) = parse(&stdout);
         for error in &mut errors {
             make_absolute(error, &self.root);
+        }
+        let mut compiled = BTreeSet::new();
+        for artifact in &artifacts {
+            if let Some(text) = dep_info_of(artifact).and_then(|p| std::fs::read_to_string(p).ok())
+            {
+                for source in sources_in_dep_info(&text) {
+                    let path = self.root.join(source);
+                    compiled.insert(path.canonicalize().unwrap_or(path));
+                }
+            }
         }
         let success = output.status.success();
         if !success && errors.is_empty() {
@@ -147,24 +162,35 @@ impl Check {
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             ));
         }
-        Ok(Outcome { success, errors })
+        Ok(Outcome {
+            success,
+            errors,
+            compiled,
+        })
     }
 }
 
-/// Reads the error diagnostics out of cargo's JSON output. Lines that are not a compiler
-/// message are skipped, and so is a diagnostic cargo repeats for a second target.
-fn parse_errors(stdout: &str) -> Vec<Diagnostic> {
+/// Reads cargo's JSON output: the error diagnostics, and the files of the artifacts.
+/// Lines that are neither are skipped, and so is a diagnostic cargo repeats for a second
+/// target.
+fn parse(stdout: &str) -> (Vec<Diagnostic>, Vec<PathBuf>) {
     #[derive(Deserialize)]
     struct Line {
         reason: String,
         message: Option<serde_json::Value>,
+        #[serde(default)]
+        filenames: Vec<PathBuf>,
     }
     let mut errors = Vec::new();
+    let mut artifacts = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in stdout.lines() {
         let Ok(parsed) = serde_json::from_str::<Line>(line) else {
             continue;
         };
+        if parsed.reason == "compiler-artifact" {
+            artifacts.extend(parsed.filenames);
+        }
         if parsed.reason != "compiler-message" {
             continue;
         }
@@ -179,7 +205,25 @@ fn parse_errors(stdout: &str) -> Vec<Diagnostic> {
             errors.push(diagnostic);
         }
     }
-    errors
+    (errors, artifacts)
+}
+
+/// The dependency file the compiler wrote next to an artifact: `deps/libfoo-1a2b.rmeta`
+/// has `deps/foo-1a2b.d`.
+fn dep_info_of(artifact: &Path) -> Option<PathBuf> {
+    let stem = artifact.file_stem()?.to_str()?;
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    Some(artifact.with_file_name(format!("{stem}.d")))
+}
+
+/// The source files a dependency file lists. Each has a line of its own that ends in a
+/// colon, and a space in a path is written `\ `.
+fn sources_in_dep_info(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.strip_suffix(':'))
+        .filter(|path| !path.is_empty() && !path.starts_with('#'))
+        .map(|path| PathBuf::from(path.replace("\\ ", " ")))
+        .collect()
 }
 
 /// rustc names a file of the workspace relative to the workspace root.
@@ -202,7 +246,7 @@ mod tests {
     #[test]
     fn errors_are_read_and_everything_else_is_skipped() {
         let stdout = concat!(
-            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x"}}"#,
+            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x"},"filenames":["/t/debug/deps/libx-1a.rmeta"]}"#,
             "\n",
             r#"{"reason":"compiler-message","message":{"message":"unused variable","code":null,"level":"warning","spans":[],"children":[]}}"#,
             "\n",
@@ -212,7 +256,8 @@ mod tests {
             r#"{"reason":"build-finished","success":false}"#,
             "\n",
         );
-        let errors = parse_errors(stdout);
+        let (errors, artifacts) = parse(stdout);
+        assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libx-1a.rmeta")]);
         assert_eq!(errors.len(), 1);
         let error = &errors[0];
         assert_eq!(error.code(), Some("E0277"));
@@ -225,7 +270,7 @@ mod tests {
     #[test]
     fn a_repeated_error_is_kept_once() {
         let line = r#"{"reason":"compiler-message","message":{"message":"m","code":null,"level":"error","spans":[],"children":[]}}"#;
-        assert_eq!(parse_errors(&format!("{line}\n{line}\n")).len(), 1);
+        assert_eq!(parse(&format!("{line}\n{line}\n")).0.len(), 1);
     }
 
     #[test]
@@ -239,10 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn the_dependency_file_is_next_to_the_artifact() {
+        assert_eq!(
+            dep_info_of(Path::new("/t/debug/deps/libfoo-1a2b.rmeta")),
+            Some("/t/debug/deps/foo-1a2b.d".into())
+        );
+        assert_eq!(
+            dep_info_of(Path::new("/t/debug/examples/libdemo-1a2b.rmeta")),
+            Some("/t/debug/examples/demo-1a2b.d".into())
+        );
+    }
+
+    #[test]
+    fn the_sources_of_a_dependency_file_are_read() {
+        let text = "/t/deps/foo-1a.d: src/lib.rs src/my\\ mod.rs\n\n/t/deps/libfoo-1a.rmeta: src/lib.rs src/my\\ mod.rs\n\nsrc/lib.rs:\nsrc/my\\ mod.rs:\n\n# env-dep:X=1\n";
+        assert_eq!(
+            sources_in_dep_info(text),
+            [PathBuf::from("src/lib.rs"), PathBuf::from("src/my mod.rs")]
+        );
+    }
+
+    #[test]
     fn a_fixture_that_compiles_is_a_success() {
         let outcome = testutil::check("basic").run().unwrap();
         assert!(outcome.success);
         assert!(outcome.errors.is_empty());
+    }
+
+    #[test]
+    fn the_files_of_every_target_are_compiled() {
+        let fixture = testutil::fixture("targets").canonicalize().unwrap();
+        let outcome = testutil::check("targets").run().unwrap();
+        let expected: BTreeSet<PathBuf> = ["src/lib.rs", "tests/it.rs", "examples/demo.rs"]
+            .iter()
+            .map(|file| fixture.join(file))
+            .collect();
+        assert_eq!(outcome.compiled, expected);
     }
 
     #[test]

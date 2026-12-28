@@ -15,7 +15,7 @@ An attribute that only has meaning while a certain derive is present, such as `#
 _Avoid_: inert attribute, derive attribute
 
 **Candidate**:
-A derive that cargo-underive is allowed to remove. A derive that is out of scope (a trait it does not handle, or a public type in a published crate) is not a candidate and is never touched.
+A derive that cargo-underive is allowed to remove. A derive that is out of scope is not a candidate and is never touched: a trait it does not handle, a public type in a published crate, or code that the compile may have left out (a file outside every target, or anything under a `#[cfg]` other than `#[cfg(test)]`).
 _Avoid_: target
 
 **Closed crate**:

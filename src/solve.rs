@@ -1,0 +1,580 @@
+//! The search: which candidates can be removed (ADR-0001, ADR-0002).
+//!
+//! It removes every candidate, compiles, restores the ones the errors point to, and repeats.
+//! When the errors of a round point to nothing it can restore, it bisects: it tries one half
+//! of what is still removed, then the other.
+//!
+//! A set of derives is returned as unused only after a compile without exactly that set has
+//! succeeded. Reading the errors only decides how many compiles that takes.
+
+use std::collections::BTreeSet;
+
+use crate::attribute::{self, Need};
+use crate::check::Diagnostic;
+use crate::scan::Trait;
+use crate::workspace::{Build, BuildError, Candidate, DeriveId};
+
+/// What a round did after its compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The compile succeeded.
+    Compiled,
+    /// The errors named the derives to restore.
+    Restored,
+    /// Only the loose reading of the errors named derives to restore.
+    RestoredLoosely,
+    /// The errors named nothing: the removed candidates are split in two (bisection).
+    Split,
+    /// The errors named nothing and one candidate was left: it is used.
+    Isolated,
+}
+
+/// One compile, for showing progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round {
+    pub number: usize,
+    /// How many candidates were removed in this compile.
+    pub removed: usize,
+    pub errors: usize,
+    pub step: Step,
+    /// How many candidates the round restored.
+    pub restored: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub unused: BTreeSet<DeriveId>,
+    pub rounds: usize,
+}
+
+/// Finds the unused derives among `candidates`.
+///
+/// The workspace must compile with nothing removed. `on_round` is called after each compile.
+pub fn search(
+    candidates: &[Candidate],
+    build: &mut dyn Build,
+    on_round: &mut dyn FnMut(&Round),
+) -> Result<Found, BuildError> {
+    let mut search = Search {
+        candidates,
+        build,
+        on_round,
+        rounds: 0,
+    };
+    let all: BTreeSet<DeriveId> = candidates.iter().map(|c| c.id).collect();
+    let unused = if all.is_empty() {
+        all
+    } else {
+        search.settle(&BTreeSet::new(), all)?
+    };
+    Ok(Found {
+        unused,
+        rounds: search.rounds,
+    })
+}
+
+struct Search<'a> {
+    candidates: &'a [Candidate],
+    build: &'a mut dyn Build,
+    on_round: &'a mut dyn FnMut(&Round),
+    rounds: usize,
+}
+
+impl Search<'_> {
+    /// Returns a part of `trying` that can be removed on top of `base`.
+    ///
+    /// The workspace compiles without `base`. The same holds for `base` with the returned
+    /// set, because a compile of exactly that has succeeded.
+    fn settle(
+        &mut self,
+        base: &BTreeSet<DeriveId>,
+        mut trying: BTreeSet<DeriveId>,
+    ) -> Result<BTreeSet<DeriveId>, BuildError> {
+        loop {
+            let removed: BTreeSet<DeriveId> = base.union(&trying).copied().collect();
+            let outcome = self.build.build(&removed)?;
+            self.rounds += 1;
+            let mut round = Round {
+                number: self.rounds,
+                removed: removed.len(),
+                errors: outcome.errors.len(),
+                step: Step::Compiled,
+                restored: 0,
+            };
+            if outcome.success {
+                (self.on_round)(&round);
+                return Ok(trying);
+            }
+
+            let mut restore = self.named(&outcome.errors, &trying, attribute::attribute);
+            round.step = Step::Restored;
+            if restore.is_empty() {
+                restore = self.named(&outcome.errors, &trying, attribute::attribute_loosely);
+                round.step = Step::RestoredLoosely;
+            }
+            if !restore.is_empty() {
+                round.restored = restore.len();
+                (self.on_round)(&round);
+                trying.retain(|id| !restore.contains(id));
+                if trying.is_empty() {
+                    return Ok(trying);
+                }
+                continue;
+            }
+
+            if trying.len() == 1 {
+                round.step = Step::Isolated;
+                round.restored = 1;
+                (self.on_round)(&round);
+                return Ok(BTreeSet::new());
+            }
+            round.step = Step::Split;
+            (self.on_round)(&round);
+            // The ids are in source order, so each half keeps the derives of a type and of
+            // a file together as far as it can.
+            let second: BTreeSet<DeriveId> =
+                trying.iter().skip(trying.len() / 2).copied().collect();
+            let first: BTreeSet<DeriveId> = trying.difference(&second).copied().collect();
+            let mut unused = self.settle(base, first)?;
+            let with_first: BTreeSet<DeriveId> = base.union(&unused).copied().collect();
+            unused.extend(self.settle(&with_first, second)?);
+            return Ok(unused);
+        }
+    }
+
+    /// The candidates in `trying` that the errors name, by the given reading.
+    fn named(
+        &self,
+        errors: &[Diagnostic],
+        trying: &BTreeSet<DeriveId>,
+        read: fn(&Diagnostic) -> Vec<Need>,
+    ) -> BTreeSet<DeriveId> {
+        let mut named = BTreeSet::new();
+        for need in errors.iter().flat_map(read) {
+            // A trait cannot be implemented without the traits it builds on, so those are
+            // restored in the same round.
+            for &tr in with_supertraits(need.tr) {
+                let matches: Vec<&Candidate> = self
+                    .candidates
+                    .iter()
+                    .filter(|c| {
+                        c.type_name == need.type_name && c.tr == tr && trying.contains(&c.id)
+                    })
+                    .collect();
+                // Types that share the name are told apart by the defining file, when the
+                // error shows it and it is one of theirs. Otherwise all of them are restored.
+                let defined_in = need
+                    .defined_in
+                    .as_ref()
+                    .map(|file| file.canonicalize().unwrap_or_else(|_| file.clone()));
+                let in_file: Vec<&Candidate> = matches
+                    .iter()
+                    .copied()
+                    .filter(|c| Some(&c.file) == defined_in.as_ref())
+                    .collect();
+                let chosen = if in_file.is_empty() { matches } else { in_file };
+                named.extend(chosen.iter().map(|c| c.id));
+            }
+        }
+        named
+    }
+}
+
+/// The trait and the traits its derive needs on the same type.
+fn with_supertraits(tr: Trait) -> &'static [Trait] {
+    match tr {
+        Trait::Copy => &[Trait::Copy, Trait::Clone],
+        Trait::Eq => &[Trait::Eq, Trait::PartialEq],
+        Trait::PartialOrd => &[Trait::PartialOrd, Trait::PartialEq],
+        Trait::Ord => &[Trait::Ord, Trait::PartialOrd, Trait::Eq, Trait::PartialEq],
+        Trait::Debug => &[Trait::Debug],
+        Trait::Clone => &[Trait::Clone],
+        Trait::PartialEq => &[Trait::PartialEq],
+        Trait::Hash => &[Trait::Hash],
+        Trait::Default => &[Trait::Default],
+        Trait::Serialize => &[Trait::Serialize],
+        Trait::Deserialize => &[Trait::Deserialize],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::{Check, Outcome};
+    use crate::edit::DeriveRef;
+    use crate::testutil;
+    use crate::workspace::{Tree, Workspace};
+
+    fn id(n: usize) -> DeriveId {
+        DeriveId {
+            file: 0,
+            at: DeriveRef {
+                ty: n,
+                attr: 0,
+                tr: 0,
+            },
+        }
+    }
+
+    /// Candidate `n` is `Clone` on the type `T<n>`, all in one file.
+    fn candidates(count: usize) -> Vec<Candidate> {
+        (0..count)
+            .map(|n| Candidate {
+                id: id(n),
+                type_name: format!("T{n}"),
+                tr: Trait::Clone,
+                file: "/w/src/lib.rs".into(),
+                line: n + 1,
+            })
+            .collect()
+    }
+
+    fn error(message: String) -> Diagnostic {
+        Diagnostic {
+            message,
+            code: None,
+            level: "error".into(),
+            spans: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// A workspace that is described by a function from the removed set to the errors.
+    struct Fake<F: FnMut(&BTreeSet<DeriveId>) -> Vec<Diagnostic>> {
+        errors: F,
+        builds: Vec<BTreeSet<DeriveId>>,
+    }
+
+    impl<F: FnMut(&BTreeSet<DeriveId>) -> Vec<Diagnostic>> Build for Fake<F> {
+        fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
+            self.builds.push(removed.clone());
+            let errors = (self.errors)(removed);
+            Ok(Outcome {
+                success: errors.is_empty(),
+                errors,
+                compiled: BTreeSet::new(),
+            })
+        }
+    }
+
+    fn run<F: FnMut(&BTreeSet<DeriveId>) -> Vec<Diagnostic>>(
+        count: usize,
+        errors: F,
+    ) -> (Found, Vec<Round>, Vec<BTreeSet<DeriveId>>) {
+        let mut fake = Fake {
+            errors,
+            builds: Vec::new(),
+        };
+        let mut rounds = Vec::new();
+        let found = search(&candidates(count), &mut fake, &mut |r| {
+            rounds.push(r.clone())
+        })
+        .unwrap();
+        // The promise of the module: the result is a set that was compiled and passed.
+        let passed = fake
+            .builds
+            .iter()
+            .any(|b| *b == found.unused && (fake.errors)(b).is_empty());
+        assert!(
+            passed || found.unused.is_empty(),
+            "the result was never compiled"
+        );
+        assert_eq!(found.rounds, rounds.len());
+        (found, rounds, fake.builds)
+    }
+
+    fn ids(ns: &[usize]) -> BTreeSet<DeriveId> {
+        ns.iter().map(|&n| id(n)).collect()
+    }
+
+    #[test]
+    fn no_candidates_need_no_compile() {
+        let (found, rounds, _) = run(0, |_| panic!("no compile"));
+        assert_eq!(found.unused, ids(&[]));
+        assert!(rounds.is_empty());
+    }
+
+    #[test]
+    fn everything_is_unused_when_the_first_compile_passes() {
+        let (found, rounds, _) = run(5, |_| Vec::new());
+        assert_eq!(found.unused, ids(&[0, 1, 2, 3, 4]));
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].step, Step::Compiled);
+    }
+
+    #[test]
+    fn named_derives_are_restored_round_by_round() {
+        // 1 and 3 are used. The error for 3 only shows once 1 is back.
+        let (found, rounds, _) = run(5, |removed| {
+            if removed.contains(&id(1)) {
+                vec![error("the trait bound `T1: Clone` is not satisfied".into())]
+            } else if removed.contains(&id(3)) {
+                vec![error("the trait bound `T3: Clone` is not satisfied".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(found.unused, ids(&[0, 2, 4]));
+        let steps: Vec<Step> = rounds.iter().map(|r| r.step).collect();
+        assert_eq!(steps, [Step::Restored, Step::Restored, Step::Compiled]);
+        assert_eq!(rounds[0].removed, 5);
+        assert_eq!(rounds[1].removed, 4);
+    }
+
+    #[test]
+    fn an_error_that_names_nothing_removed_does_not_restore() {
+        // The error names a type that is not a candidate, so it is as good as silent.
+        let (found, _, _) = run(2, |removed| {
+            if removed.contains(&id(0)) {
+                vec![error(
+                    "the trait bound `Elsewhere: Clone` is not satisfied".into(),
+                )]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(found.unused, ids(&[1]));
+    }
+
+    #[test]
+    fn the_loose_reading_is_used_when_the_precise_one_names_nothing() {
+        let (found, rounds, _) = run(3, |removed| {
+            if removed.contains(&id(2)) {
+                vec![error("something new about `T2` and Clone".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(found.unused, ids(&[0, 1]));
+        assert_eq!(rounds[0].step, Step::RestoredLoosely);
+    }
+
+    fn silent(used: &'static [usize]) -> impl FnMut(&BTreeSet<DeriveId>) -> Vec<Diagnostic> {
+        move |removed| {
+            if used.iter().any(|&n| removed.contains(&id(n))) {
+                vec![error(
+                    "cannot move out of `x` because it is borrowed".into(),
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn bisection_finds_one_used_derive_among_many() {
+        let (found, rounds, _) = run(64, silent(&[37]));
+        let expected: BTreeSet<DeriveId> = (0..64).filter(|&n| n != 37).map(id).collect();
+        assert_eq!(found.unused, expected);
+        assert!(rounds.len() <= 2 * 6 + 2, "{} compiles", rounds.len());
+        assert!(rounds.iter().any(|r| r.step == Step::Isolated));
+    }
+
+    #[test]
+    fn bisection_finds_every_used_derive() {
+        for used in [
+            &[0usize][..],
+            &[15],
+            &[0, 15],
+            &[3, 4, 11],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        ] {
+            let used: &'static [usize] = Vec::leak(used.to_vec());
+            let (found, _, _) = run(16, silent(used));
+            let expected: BTreeSet<DeriveId> =
+                (0..16).filter(|n| !used.contains(n)).map(id).collect();
+            assert_eq!(found.unused, expected, "{used:?}");
+        }
+    }
+
+    #[test]
+    fn bisection_and_reading_work_together() {
+        // 2 is used and silent. 9 is used and named, but only once 2 is back.
+        let (found, _, _) = run(12, |removed| {
+            if removed.contains(&id(2)) {
+                vec![error("no type here".into())]
+            } else if removed.contains(&id(9)) {
+                vec![error("`T9` doesn't implement `Clone`".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        let expected: BTreeSet<DeriveId> = (0..12).filter(|&n| n != 2 && n != 9).map(id).collect();
+        assert_eq!(found.unused, expected);
+    }
+
+    #[test]
+    fn a_derive_that_only_fails_next_to_another_is_handled() {
+        // Not monotone: removing 0 alone fails, removing 0 and 1 together passes (as with
+        // `Clone` under a `Copy` that is removed too). Both are unused together.
+        let (found, _, _) = run(2, |removed| {
+            if removed.contains(&id(0)) && !removed.contains(&id(1)) {
+                vec![error("silent".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(found.unused, ids(&[0, 1]));
+    }
+
+    #[test]
+    fn supertraits_are_restored_with_the_trait() {
+        let mut both = candidates(2);
+        both[0].type_name = "Pt".into();
+        both[0].tr = Trait::Copy;
+        both[1].type_name = "Pt".into();
+        both[1].tr = Trait::Clone;
+        let mut fake = Fake {
+            errors: |removed: &BTreeSet<DeriveId>| {
+                if removed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![error("move occurs because `p` has type `Pt`, which does not implement the `Copy` trait".into())]
+                }
+            },
+            builds: Vec::new(),
+        };
+        let found = search(&both, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(found.unused, ids(&[]));
+        assert_eq!(found.rounds, 1);
+    }
+
+    #[test]
+    fn types_with_one_name_are_told_apart_by_the_defining_file() {
+        let mut two = candidates(2);
+        for (candidate, file) in two.iter_mut().zip(["/w/src/a.rs", "/w/src/b.rs"]) {
+            candidate.type_name = "Wire".into();
+            candidate.file = file.into();
+        }
+        let mut fake = Fake {
+            errors: |removed: &BTreeSet<DeriveId>| {
+                if !removed.contains(&id(0)) {
+                    return Vec::new();
+                }
+                let mut help = error("consider annotating `Wire` with `#[derive(Clone)]`".into());
+                help.spans.push(crate::check::Span {
+                    file_name: "/w/src/a.rs".into(),
+                    line_start: 1,
+                    is_primary: true,
+                    label: None,
+                    suggested_replacement: None,
+                    text: Vec::new(),
+                });
+                let mut e = error("the trait bound `Wire: Clone` is not satisfied".into());
+                e.children.push(help);
+                vec![e]
+            },
+            builds: Vec::new(),
+        };
+        let found = search(&two, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(found.unused, ids(&[1]));
+    }
+
+    /// Searches a copy of a fixture with the real compiler and compares with `unused.txt`.
+    fn fixture_gives_its_answer(name: &str) {
+        let copy = testutil::copy_of(name, &format!("solve-{name}"));
+        let workspace = Workspace::load(&copy).unwrap();
+        assert!(workspace.skipped.is_empty());
+        let check = Check::new(&workspace.root);
+        let baseline = check.run().unwrap();
+        assert!(baseline.success, "{name} compiles as it is");
+        let candidates = workspace.candidates(&baseline.compiled);
+
+        let mut rounds = Vec::new();
+        let found = {
+            let mut tree = Tree::new(&workspace, check);
+            search(&candidates, &mut tree, &mut |r| rounds.push(r.clone())).unwrap()
+        };
+
+        let unused: BTreeSet<(String, String, String)> = candidates
+            .iter()
+            .filter(|c| found.unused.contains(&c.id))
+            .map(|c| {
+                let relative = c.file.strip_prefix(&workspace.root).unwrap();
+                (
+                    relative.to_str().unwrap().to_owned(),
+                    c.type_name.clone(),
+                    c.tr.name().to_owned(),
+                )
+            })
+            .collect();
+        let steps: Vec<Step> = rounds.iter().map(|r| r.step).collect();
+        eprintln!("{name}: {} candidates, {steps:?}", candidates.len());
+        let expected: BTreeSet<_> = testutil::unused(&testutil::fixture(name))
+            .into_iter()
+            .collect();
+        assert_eq!(unused, expected, "{name}: {rounds:#?}");
+
+        // The copy is what it was, byte for byte.
+        for file in &workspace.files {
+            assert_eq!(std::fs::read_to_string(&file.path).unwrap(), file.source);
+        }
+    }
+
+    /// Searches the workspace at `UNDERIVE_SEARCH` and prints what it finds. The files are
+    /// edited in place and put back, so run it on a clean checkout.
+    #[test]
+    #[ignore = "a development aid, run by hand"]
+    fn search_tree() {
+        let dir = std::path::PathBuf::from(std::env::var("UNDERIVE_SEARCH").unwrap());
+        let workspace = Workspace::load(&dir).unwrap();
+        for (path, why) in &workspace.skipped {
+            println!("skipped {}: {why}", path.display());
+        }
+        let check = Check::new(&workspace.root);
+        let started = std::time::Instant::now();
+        let baseline = check.run().unwrap();
+        assert!(baseline.success);
+        println!("baseline {:.1}s", started.elapsed().as_secs_f32());
+        let candidates = workspace.candidates(&baseline.compiled);
+        println!("{} candidates", candidates.len());
+        let mut tree = Tree::new(&workspace, check);
+        let mut last = std::time::Instant::now();
+        let found = search(&candidates, &mut tree, &mut |r| {
+            println!("{r:?} {:.1}s", last.elapsed().as_secs_f32());
+            last = std::time::Instant::now();
+        })
+        .unwrap();
+        drop(tree);
+        for c in candidates.iter().filter(|c| found.unused.contains(&c.id)) {
+            let relative = c.file.strip_prefix(&workspace.root).unwrap().display();
+            println!("{relative}:{} {} {}", c.line, c.type_name, c.tr.name());
+        }
+        let seconds = started.elapsed().as_secs_f32();
+        println!(
+            "{} unused, {} rounds, {seconds:.1}s",
+            found.unused.len(),
+            found.rounds
+        );
+    }
+
+    macro_rules! fixtures {
+        ($($test:ident: $name:literal,)*) => {$(
+            #[test]
+            fn $test() {
+                fixture_gives_its_answer($name);
+            }
+        )*};
+    }
+
+    fixtures! {
+        fixture_basic: "basic",
+        fixture_chains: "chains",
+        fixture_copy: "copy",
+        fixture_formatting: "formatting",
+        fixture_generic: "generic",
+        fixture_helpers: "helpers",
+        fixture_not_candidates: "not-candidates",
+        fixture_same_name: "same-name",
+        fixture_serde: "serde",
+        fixture_targets: "targets",
+        fixture_third_party: "third-party",
+        fixture_visibility: "visibility",
+        fixture_workspace: "workspace",
+    }
+
+    #[test]
+    fn every_fixture_has_a_test() {
+        assert_eq!(testutil::fixtures().len(), 13);
+    }
+}

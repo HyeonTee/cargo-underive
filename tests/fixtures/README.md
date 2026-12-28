@@ -5,7 +5,6 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | File | Meaning |
 |---|---|
 | `unused.txt` | The unused derives, one per line: the file (relative to the fixture), the type and the trait. Every other candidate is used. |
-| `known-missed.txt` | Unused derives that cargo-underive is allowed not to report, with the reason. They are also listed in `unused.txt`. |
 | `fixed/` | The source files as they must be after `--fix`, for the fixtures that test editing. |
 
 `unused.txt` is written by hand and checked by `tools/underive_proto.py oracle`, which does not read compiler errors: it removes the listed derives and expects the fixture to compile, then removes each remaining candidate on its own and expects it not to.
@@ -17,7 +16,7 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `copy` | `Copy`, including an error that does not name the type |
 | `helpers` | `#[default]` goes with `Default` |
 | `serde` | `Serialize`, `Deserialize` and `#[serde(...)]` on types and fields |
-| `same-name` | Two types with one name (ADR-0002) |
+| `same-name` | Two types with one name, told apart by the file the error shows (ADR-0002) |
 | `generic` | Type and lifetime parameters |
 | `visibility` | A publishable crate: `pub` types are not candidates (ADR-0003) |
 | `workspace` | Three members, one publishable, with uses across crates |

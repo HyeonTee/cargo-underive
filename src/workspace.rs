@@ -1,0 +1,440 @@
+//! The source files of a Cargo workspace, the candidates in them, and the edits on disk.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+
+use crate::check::{Check, CheckError, Outcome};
+use crate::edit::{self, DeriveRef};
+use crate::scan::{self, Trait, TypeDecl};
+
+/// One derive in the workspace: a file, by its index in [`Workspace::files`], and the
+/// derive in that file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeriveId {
+    pub file: usize,
+    pub at: DeriveRef,
+}
+
+/// A derive that may be removed (see the glossary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub id: DeriveId,
+    pub type_name: String,
+    pub tr: Trait,
+    pub file: PathBuf,
+    /// The line of the derive attribute.
+    pub line: usize,
+}
+
+/// A source file that has at least one derive attribute on a type.
+#[derive(Debug)]
+pub struct SourceFile {
+    /// Absolute, with links resolved.
+    pub path: PathBuf,
+    pub source: String,
+    pub types: Vec<TypeDecl>,
+    /// The file belongs to a crate with `publish = false` (ADR-0003).
+    pub closed: bool,
+}
+
+#[derive(Debug)]
+pub struct Workspace {
+    /// The directory of the workspace's `Cargo.toml`, with links resolved.
+    pub root: PathBuf,
+    /// Where cargo puts the build output of this workspace.
+    pub target_dir: PathBuf,
+    pub files: Vec<SourceFile>,
+    /// The `.rs` files that could not be read or parsed, each with the reason. Their
+    /// derives are not looked at.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+#[derive(Debug)]
+pub enum WorkspaceError {
+    /// `cargo metadata` could not be started or failed.
+    Metadata(String),
+    Io(PathBuf, std::io::Error),
+}
+
+impl std::fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkspaceError::Metadata(why) => write!(f, "cargo metadata failed: {why}"),
+            WorkspaceError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+#[derive(Deserialize)]
+struct Metadata {
+    workspace_root: PathBuf,
+    target_directory: PathBuf,
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    manifest_path: PathBuf,
+    /// `null` when the crate can be published anywhere, `[]` for `publish = false`.
+    publish: Option<Vec<String>>,
+}
+
+impl Workspace {
+    /// Reads the workspace that `dir` is in: every `.rs` file under each member's directory.
+    pub fn load(dir: &Path) -> Result<Workspace, WorkspaceError> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let output = Command::new(cargo)
+            .current_dir(dir)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(WorkspaceError::Metadata(stderr.trim().to_owned()));
+        }
+        let metadata: Metadata = serde_json::from_slice(&output.stdout)
+            .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
+
+        let resolve = |path: &Path| {
+            path.canonicalize()
+                .map_err(|e| WorkspaceError::Io(path.to_path_buf(), e))
+        };
+        let mut found: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for package in &metadata.packages {
+            let closed = package.publish.as_ref().is_some_and(|to| to.is_empty());
+            let package_dir = package.manifest_path.parent().unwrap_or(Path::new("."));
+            let mut paths = Vec::new();
+            rust_files(&resolve(package_dir)?, true, &mut paths)?;
+            for path in paths {
+                found.entry(path).or_insert(closed);
+            }
+        }
+
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        for (path, closed) in found {
+            let source = match std::fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(e) => {
+                    skipped.push((path, e.to_string()));
+                    continue;
+                }
+            };
+            match scan::scan(&source) {
+                Ok(types) if types.is_empty() => {}
+                Ok(types) => files.push(SourceFile {
+                    path,
+                    source,
+                    types,
+                    closed,
+                }),
+                Err(e) => skipped.push((path, e.to_string())),
+            }
+        }
+        Ok(Workspace {
+            root: resolve(&metadata.workspace_root)?,
+            target_dir: metadata.target_directory,
+            files,
+            skipped,
+        })
+    }
+
+    /// The candidates, in the order of the files and of the source.
+    ///
+    /// `compiled` is the set of files the unchanged workspace was built from
+    /// ([`Outcome::compiled`]). A derive is a candidate when its trait is handled, the
+    /// compile is known to have seen it, and nothing outside the workspace can use it.
+    pub fn candidates(&self, compiled: &BTreeSet<PathBuf>) -> Vec<Candidate> {
+        let mut candidates = Vec::new();
+        for (file_index, file) in self.files.iter().enumerate() {
+            if !compiled.contains(&file.path) {
+                continue;
+            }
+            for (ty, decl) in file.types.iter().enumerate() {
+                if decl.conditional || (decl.public && !file.closed) {
+                    continue;
+                }
+                for (attr, derive_attr) in decl.derive_attrs.iter().enumerate() {
+                    for (tr, derived) in derive_attr.traits.iter().enumerate() {
+                        if let Some(handled) = derived.handled {
+                            candidates.push(Candidate {
+                                id: DeriveId {
+                                    file: file_index,
+                                    at: DeriveRef { ty, attr, tr },
+                                },
+                                type_name: decl.name.clone(),
+                                tr: handled,
+                                file: file.path.clone(),
+                                line: derive_attr.line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        candidates
+    }
+}
+
+/// Collects the `.rs` files under `dir`. A directory with its own `Cargo.toml` is another
+/// package, and build output and hidden directories hold no source of this one.
+fn rust_files(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(), WorkspaceError> {
+    if !top && dir.join("Cargo.toml").exists() {
+        return Ok(());
+    }
+    let io = |e| WorkspaceError::Io(dir.to_path_buf(), e);
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let path = entry.map_err(io)?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                rust_files(&path, false, out)?;
+            }
+        } else if name.ends_with(".rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Something that can say whether the workspace compiles without a set of derives.
+pub trait Build {
+    fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError>;
+}
+
+#[derive(Debug)]
+pub enum BuildError {
+    Check(CheckError),
+    Io(PathBuf, std::io::Error),
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::Check(e) => e.fmt(f),
+            BuildError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// The workspace's files on disk (ADR-0004). It writes them with derives removed, compiles,
+/// and writes the original content back when it is dropped.
+pub struct Tree<'w> {
+    workspace: &'w Workspace,
+    check: Check,
+    /// For each file, what is on disk now when that is not the original content.
+    edited: Vec<Option<String>>,
+    restore_on_drop: bool,
+}
+
+impl<'w> Tree<'w> {
+    pub fn new(workspace: &'w Workspace, check: Check) -> Self {
+        Tree {
+            workspace,
+            check,
+            edited: workspace.files.iter().map(|_| None).collect(),
+            restore_on_drop: true,
+        }
+    }
+
+    /// Makes the files on disk the original ones without the derives in `removed`. A file
+    /// that already has the right content is not written, so cargo does not rebuild it.
+    pub fn write(&mut self, removed: &BTreeSet<DeriveId>) -> Result<(), BuildError> {
+        let mut by_file: BTreeMap<usize, BTreeSet<DeriveRef>> = BTreeMap::new();
+        for id in removed {
+            by_file.entry(id.file).or_default().insert(id.at);
+        }
+        for (index, file) in self.workspace.files.iter().enumerate() {
+            let wanted = by_file
+                .get(&index)
+                .map(|refs| edit::remove(&file.source, &file.types, refs))
+                .filter(|text| *text != file.source);
+            if wanted != self.edited[index] {
+                let text = wanted.as_deref().unwrap_or(&file.source);
+                std::fs::write(&file.path, text)
+                    .map_err(|e| BuildError::Io(file.path.clone(), e))?;
+                self.edited[index] = wanted;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the original content back.
+    pub fn restore(&mut self) -> Result<(), BuildError> {
+        self.write(&BTreeSet::new())
+    }
+
+    /// Leaves the files without the derives in `removed`, for `--fix`.
+    pub fn keep(mut self, removed: &BTreeSet<DeriveId>) -> Result<(), BuildError> {
+        self.write(removed)?;
+        self.restore_on_drop = false;
+        Ok(())
+    }
+}
+
+impl Build for Tree<'_> {
+    fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
+        self.write(removed)?;
+        self.check.run().map_err(BuildError::Check)
+    }
+}
+
+impl Drop for Tree<'_> {
+    fn drop(&mut self) {
+        if self.restore_on_drop {
+            let _ = self.restore();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    fn names(candidates: &[Candidate]) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|c| format!("{} {}", c.type_name, c.tr.name()))
+            .collect()
+    }
+
+    fn all_files(workspace: &Workspace) -> BTreeSet<PathBuf> {
+        workspace.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    #[test]
+    fn the_members_of_a_workspace_are_read_with_their_publish_setting() {
+        let fixture = testutil::fixture("workspace");
+        let workspace = Workspace::load(&fixture).unwrap();
+        assert_eq!(workspace.root, fixture.canonicalize().unwrap());
+        assert!(workspace.skipped.is_empty());
+        let files: Vec<(String, bool)> = workspace
+            .files
+            .iter()
+            .map(|f| {
+                let relative = f.path.strip_prefix(&workspace.root).unwrap();
+                (relative.to_str().unwrap().to_owned(), f.closed)
+            })
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("app/src/main.rs".to_owned(), true),
+                ("core/src/lib.rs".to_owned(), false),
+                ("shared/src/lib.rs".to_owned(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn loading_from_a_member_finds_the_whole_workspace() {
+        let workspace = Workspace::load(&testutil::fixture("workspace").join("app")).unwrap();
+        assert_eq!(workspace.files.len(), 3);
+    }
+
+    #[test]
+    fn a_public_type_is_a_candidate_only_in_a_closed_crate() {
+        let workspace = Workspace::load(&testutil::fixture("visibility")).unwrap();
+        let candidates = workspace.candidates(&all_files(&workspace));
+        assert!(!candidates.is_empty());
+        let file = &workspace.files[0];
+        assert!(!file.closed);
+        for candidate in &candidates {
+            assert!(!file.types[candidate.id.at.ty].public, "{candidate:?}");
+        }
+        let public_derives = file.types.iter().filter(|t| t.public).count();
+        assert!(
+            public_derives > 0,
+            "the fixture has public types to leave out"
+        );
+    }
+
+    #[test]
+    fn the_formatting_fixture_and_its_fixed_tree_are_not_mixed() {
+        // `fixed/` has no manifest of its own, so its file is read as a source file. It is
+        // not part of any target, which is what keeps it out of the candidates.
+        let workspace = Workspace::load(&testutil::fixture("formatting")).unwrap();
+        let lib = workspace.root.join("src/lib.rs");
+        let candidates = workspace.candidates(&BTreeSet::from([lib.clone()]));
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|c| c.file == lib));
+    }
+
+    #[test]
+    fn a_file_that_was_not_compiled_has_no_candidates() {
+        let workspace = Workspace::load(&testutil::fixture("basic")).unwrap();
+        assert!(workspace.candidates(&BTreeSet::new()).is_empty());
+        assert!(!workspace.candidates(&all_files(&workspace)).is_empty());
+    }
+
+    #[test]
+    fn a_conditional_type_and_an_unhandled_trait_are_not_candidates() {
+        let copy = testutil::copy_of("basic", "workspace-conditional");
+        std::fs::write(
+            copy.join("src/lib.rs"),
+            "#[derive(Clone, thiserror::Error)] pub struct Plain;\n\
+             #[cfg(feature = \"x\")] #[derive(Clone)] pub struct Gated;\n",
+        )
+        .unwrap();
+        let workspace = Workspace::load(&copy).unwrap();
+        let candidates = workspace.candidates(&all_files(&workspace));
+        assert_eq!(names(&candidates), ["Plain Clone"]);
+        assert_eq!(candidates[0].line, 1);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_skipped() {
+        let copy = testutil::copy_of("basic", "workspace-skipped");
+        std::fs::write(copy.join("src/broken.rs"), "struct {").unwrap();
+        let workspace = Workspace::load(&copy).unwrap();
+        assert_eq!(workspace.skipped.len(), 1);
+        assert!(workspace.skipped[0].0.ends_with("src/broken.rs"));
+        assert_eq!(workspace.files.len(), 1);
+    }
+
+    #[test]
+    fn a_directory_outside_a_workspace_is_an_error() {
+        let empty = testutil::TempDir::new("no-workspace");
+        assert!(matches!(
+            Workspace::load(empty.path()),
+            Err(WorkspaceError::Metadata(_))
+        ));
+    }
+
+    #[test]
+    fn the_tree_writes_edits_and_puts_the_files_back() {
+        let copy = testutil::copy_of("basic", "workspace-tree");
+        let workspace = Workspace::load(&copy).unwrap();
+        let file = &workspace.files[0];
+        let all: BTreeSet<DeriveId> = workspace
+            .candidates(&all_files(&workspace))
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        {
+            let mut tree = Tree::new(&workspace, Check::new(&copy));
+            tree.write(&all).unwrap();
+            let edited = std::fs::read_to_string(&file.path).unwrap();
+            assert_ne!(edited, file.source);
+            assert!(!edited.contains("#[derive("));
+        }
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), file.source);
+
+        Tree::new(&workspace, Check::new(&copy)).keep(&all).unwrap();
+        assert!(
+            !std::fs::read_to_string(&file.path)
+                .unwrap()
+                .contains("#[derive(")
+        );
+    }
+}

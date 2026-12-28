@@ -102,6 +102,9 @@ pub struct TypeDecl {
     pub name: String,
     /// Written with plain `pub`. `pub(crate)` and the like are not public (ADR-0003).
     pub public: bool,
+    /// The type, or something it is written inside, has a `#[cfg(...)]` other than
+    /// `#[cfg(test)]`. One compile says nothing about code that it may have left out.
+    pub conditional: bool,
     pub derive_attrs: Vec<DeriveAttr>,
     /// On the type, its fields, its variants and their fields.
     pub helpers: Vec<HelperAttr>,
@@ -161,6 +164,7 @@ pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
     let mut collector = Collector {
         offsets: Offsets::new(source),
         types: Vec::new(),
+        conditions: usize::from(has_condition(&file.attrs)),
     };
     collector.visit_file(&file);
     Ok(collector.types)
@@ -169,6 +173,16 @@ pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
 struct Collector<'s> {
     offsets: Offsets<'s>,
     types: Vec<TypeDecl>,
+    /// How many of the items around the current one have a condition.
+    conditions: usize,
+}
+
+/// Whether one of the attributes is a `#[cfg(...)]` other than `#[cfg(test)]`.
+fn has_condition(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| match &attr.meta {
+        Meta::List(list) if list.path.is_ident("cfg") => list.tokens.to_string() != "test",
+        _ => false,
+    })
 }
 
 impl Collector<'_> {
@@ -201,6 +215,7 @@ impl Collector<'_> {
         self.types.push(TypeDecl {
             name: name.to_string(),
             public: matches!(vis, Visibility::Public(_)),
+            conditional: self.conditions > 0,
             derive_attrs,
             helpers,
         });
@@ -256,6 +271,40 @@ fn field_attrs(fields: &Fields) -> impl Iterator<Item = &[Attribute]> {
 }
 
 impl<'ast> Visit<'ast> for Collector<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::Item;
+        let attrs: &[Attribute] = match item {
+            Item::Const(i) => &i.attrs,
+            Item::Enum(i) => &i.attrs,
+            Item::Fn(i) => &i.attrs,
+            Item::Impl(i) => &i.attrs,
+            Item::Mod(i) => &i.attrs,
+            Item::Static(i) => &i.attrs,
+            Item::Struct(i) => &i.attrs,
+            Item::Trait(i) => &i.attrs,
+            Item::Union(i) => &i.attrs,
+            _ => &[],
+        };
+        let conditional = has_condition(attrs);
+        self.conditions += usize::from(conditional);
+        visit::visit_item(self, item);
+        self.conditions -= usize::from(conditional);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        let conditional = has_condition(&item.attrs);
+        self.conditions += usize::from(conditional);
+        visit::visit_impl_item_fn(self, item);
+        self.conditions -= usize::from(conditional);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        let conditional = has_condition(&item.attrs);
+        self.conditions += usize::from(conditional);
+        visit::visit_trait_item_fn(self, item);
+        self.conditions -= usize::from(conditional);
+    }
+
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let inner: Vec<&[Attribute]> = field_attrs(&item.fields).collect();
         self.add(&item.ident, &item.vis, &item.attrs, &inner);
@@ -452,6 +501,44 @@ mod tests {
         .unwrap();
         let found: Vec<_> = types.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(found, ["InModule", "InFunction", "InMethod"]);
+    }
+
+    #[test]
+    fn a_cfg_other_than_test_makes_a_type_conditional() {
+        let types = scan(
+            "#[derive(Clone)] struct Plain;
+             #[cfg(test)] mod tests { #[derive(Clone)] struct InTests; }
+             #[cfg(test)] #[derive(Clone)] struct ForTests;
+             #[cfg(feature = \"x\")] #[derive(Clone)] struct Gated;
+             #[cfg(unix)] mod m { mod n { #[derive(Clone)] struct InGatedModule; } }
+             #[cfg(not(test))] fn f() { #[derive(Clone)] struct InGatedFunction; }
+             impl X { #[cfg(windows)] fn g() { #[derive(Clone)] struct InGatedMethod; } }
+             #[derive(Clone)] struct After;",
+        )
+        .unwrap();
+        let conditional: Vec<_> = types
+            .iter()
+            .map(|t| (t.name.as_str(), t.conditional))
+            .collect();
+        assert_eq!(
+            conditional,
+            [
+                ("Plain", false),
+                ("InTests", false),
+                ("ForTests", false),
+                ("Gated", true),
+                ("InGatedModule", true),
+                ("InGatedFunction", true),
+                ("InGatedMethod", true),
+                ("After", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cfg_on_the_file_makes_every_type_conditional() {
+        let types = scan("#![cfg(feature = \"x\")]\n#[derive(Clone)] struct A;").unwrap();
+        assert!(types[0].conditional);
     }
 
     #[test]
