@@ -45,6 +45,11 @@ pub fn rust_files(fixture: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// A relative path as the fixture files write it, with `/` on every platform.
+pub fn slashes(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
 /// The lines of the fixture's `unused.txt`: file, type and trait.
 pub fn unused(fixture: &Path) -> Vec<(String, String, String)> {
     std::fs::read_to_string(fixture.join("unused.txt"))
@@ -126,7 +131,7 @@ impl TempDir {
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).unwrap();
         // The same path the compiler reports, also where the temporary directory is a link.
-        TempDir(dir.canonicalize().unwrap())
+        TempDir(crate::workspace::resolved(&dir).unwrap())
     }
 
     pub fn path(&self) -> &Path {

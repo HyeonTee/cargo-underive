@@ -11,6 +11,21 @@ use crate::check::{Check, CheckError, Outcome};
 use crate::edit::{self, DeriveRef};
 use crate::scan::{self, Trait, TypeDecl};
 
+/// The path with links resolved, as `std::fs::canonicalize` gives it, but on Windows without
+/// the `\\?\` prefix where the path does not need it. cargo and the compiler print paths
+/// without the prefix, and a process cannot be started in a directory named with it.
+pub fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let full = path.canonicalize()?;
+    if cfg!(windows)
+        && let Some(text) = full.to_str()
+        && let Some(plain) = text.strip_prefix(r"\\?\")
+        && plain.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(full)
+}
+
 /// One derive in the workspace: a file, by its index in [`Workspace::files`], and the
 /// derive in that file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,10 +116,8 @@ impl Workspace {
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
 
-        let resolve = |path: &Path| {
-            path.canonicalize()
-                .map_err(|e| WorkspaceError::Io(path.to_path_buf(), e))
-        };
+        let resolve =
+            |path: &Path| resolved(path).map_err(|e| WorkspaceError::Io(path.to_path_buf(), e));
         let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
         for package in &metadata.packages {
             let closed = package.publish.as_ref().is_some_and(|to| to.is_empty());
@@ -366,14 +379,14 @@ mod tests {
     fn the_members_of_a_workspace_are_read_with_their_publish_setting() {
         let fixture = testutil::fixture("workspace");
         let workspace = Workspace::load(&fixture).unwrap();
-        assert_eq!(workspace.root, fixture.canonicalize().unwrap());
+        assert_eq!(workspace.root, resolved(&fixture).unwrap());
         assert!(workspace.skipped.is_empty());
         let files: Vec<(String, bool)> = workspace
             .files
             .iter()
             .map(|f| {
                 let relative = f.path.strip_prefix(&workspace.root).unwrap();
-                (relative.to_str().unwrap().to_owned(), f.closed)
+                (testutil::slashes(relative), f.closed)
             })
             .collect();
         assert_eq!(

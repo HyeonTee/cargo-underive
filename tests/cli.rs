@@ -16,7 +16,7 @@ impl Copy {
         let to = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_dir_all(&to);
         copy_dir(&from, &to);
-        Copy(to.canonicalize().unwrap())
+        Copy(to)
     }
 
     fn path(&self) -> &Path {
@@ -84,7 +84,8 @@ impl From<Output> for Run {
     fn from(output: Output) -> Run {
         Run {
             code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            // The paths in the report have the platform's separator.
+            stdout: String::from_utf8_lossy(&output.stdout).replace('\\', "/"),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }
     }

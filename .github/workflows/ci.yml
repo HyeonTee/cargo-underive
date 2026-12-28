@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The compiler's wording changes between versions (ADR-0002). A weekly run notices it
+  # when nothing is pushed.
+  schedule:
+    - cron: "0 3 * * 1"
+
+# External actions are pinned to a commit hash, not a tag. Dependabot proposes updates.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# RUSTFLAGS is not set here on purpose. The tests run `cargo check` on the fixtures, which
+# would inherit `-D warnings` and fail on the import a removed derive leaves unused.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+
+  check:
+    name: Lint, test, package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --locked
+      - name: the fixtures' answers hold by brute force
+        run: python3 tools/underive_proto.py oracle tests/fixtures/*/
+      - name: package
+        run: cargo package --locked
+
+  # The tool edits files, runs cargo and reads the paths it prints, so the tests also run
+  # where paths and line endings differ.
+  platforms:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+
+  # The search reads the compiler's errors. The fixtures are searched with the compilers
+  # users have now and will have next, and with the oldest supported one (`rust-version`
+  # in Cargo.toml). `cargo +toolchain` also decides the compiler the tests run on the
+  # fixtures, over rust-toolchain.toml.
+  compilers:
+    name: Test (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [msrv, stable, beta, nightly]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pick the toolchain
+        id: pick
+        run: |
+          toolchain="${{ matrix.toolchain }}"
+          if [ "$toolchain" = msrv ]; then
+            toolchain="$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install "${{ steps.pick.outputs.toolchain }}" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.toolchain }}
+      - run: cargo "+${{ steps.pick.outputs.toolchain }}" test --locked

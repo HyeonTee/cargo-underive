@@ -321,7 +321,7 @@ enum E {
         file: &std::path::Path,
         types: &[TypeDecl],
     ) -> BTreeSet<DeriveRef> {
-        let relative = file.strip_prefix(fixture).unwrap().to_str().unwrap();
+        let relative = testutil::slashes(file.strip_prefix(fixture).unwrap());
         let unused = testutil::unused(fixture);
         let mut refs = BTreeSet::new();
         for (ty, decl) in types.iter().enumerate() {
@@ -329,7 +329,7 @@ enum E {
                 for (tr, derived) in derive_attr.traits.iter().enumerate() {
                     let listed = derived.handled.is_some_and(|handled| {
                         unused.iter().any(|(f, t, name)| {
-                            f == relative && *t == decl.name && name == handled.name()
+                            *f == relative && *t == decl.name && name == handled.name()
                         })
                     });
                     if listed {

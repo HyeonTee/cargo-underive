@@ -1,6 +1,6 @@
 [package]
 name = "cargo-underive"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Find derives that nothing uses, and remove them."
@@ -10,7 +10,7 @@ homepage = "https://github.com/HyeonTee/cargo-underive"
 readme = "README.md"
 keywords = ["cargo", "subcommand", "derive", "unused", "lint"]
 categories = ["development-tools::cargo-plugins"]
-exclude = ["/docs", "/tests/fixtures", "/tests/diagnostics", "/tools"]
+exclude = ["/.github", "/.gitattributes", "/docs", "/rust-toolchain.toml", "/tests", "/tools"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

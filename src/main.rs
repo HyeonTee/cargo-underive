@@ -156,7 +156,7 @@ fn run(args: &Args) -> Result<bool, String> {
         drop(tree);
     }
 
-    let base = here.canonicalize().unwrap_or(here);
+    let base = workspace::resolved(&here).unwrap_or(here);
     let base = if workspace.root.starts_with(&base) {
         base
     } else {

@@ -166,7 +166,7 @@ impl Search<'_> {
                 let defined_in = need
                     .defined_in
                     .as_ref()
-                    .map(|file| file.canonicalize().unwrap_or_else(|_| file.clone()));
+                    .map(|file| crate::workspace::resolved(file).unwrap_or_else(|_| file.clone()));
                 let in_file: Vec<&Candidate> = matches
                     .iter()
                     .copied()
@@ -490,7 +490,7 @@ mod tests {
             .map(|c| {
                 let relative = c.file.strip_prefix(&workspace.root).unwrap();
                 (
-                    relative.to_str().unwrap().to_owned(),
+                    testutil::slashes(relative),
                     c.type_name.clone(),
                     c.tr.name().to_owned(),
                 )

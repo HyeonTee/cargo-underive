@@ -607,12 +607,7 @@ enum E {
             for file in testutil::rust_files(&fixture) {
                 let source = std::fs::read_to_string(&file).unwrap();
                 let types = scan(&source).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-                let relative = file
-                    .strip_prefix(&fixture)
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_owned();
+                let relative = testutil::slashes(file.strip_prefix(&fixture).unwrap());
                 for ty in types {
                     for derived in ty.derive_attrs.iter().flat_map(|a| &a.traits) {
                         if let Some(handled) = derived.handled {

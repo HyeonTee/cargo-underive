@@ -146,7 +146,7 @@ impl Check {
             {
                 for source in sources_in_dep_info(&text) {
                     let path = self.root.join(source);
-                    compiled.insert(path.canonicalize().unwrap_or(path));
+                    compiled.insert(crate::workspace::resolved(&path).unwrap_or(path));
                 }
             }
         }
@@ -189,7 +189,7 @@ fn parse(stdout: &str) -> Parsed {
         if parsed.reason == "compiler-artifact" {
             artifacts.extend(parsed.filenames);
             if let (Some(manifest), Some(false)) = (parsed.manifest_path, parsed.fresh) {
-                rebuilt.insert(manifest.canonicalize().unwrap_or(manifest));
+                rebuilt.insert(crate::workspace::resolved(&manifest).unwrap_or(manifest));
             }
         }
         if parsed.reason != "compiler-message" {
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn the_files_of_every_target_are_compiled() {
-        let fixture = testutil::fixture("targets").canonicalize().unwrap();
+        let fixture = crate::workspace::resolved(&testutil::fixture("targets")).unwrap();
         let outcome = testutil::check("targets").run().unwrap();
         let expected: BTreeSet<PathBuf> = ["src/lib.rs", "tests/it.rs", "examples/demo.rs"]
             .iter()

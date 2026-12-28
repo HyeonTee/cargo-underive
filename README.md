@@ -2,8 +2,6 @@
 
 Find derives that nothing uses, and remove them.
 
-> **Status: not released yet.** The search, the report and `--fix` work, and are tested on fixtures and on a real workspace. The decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md).
-
 The compiler warns about a function that is never called, but not about a trait implementation that is never used. A `#[derive(Hash)]` that was needed once stays after the code that needed it is gone. Those leftover derives cost compile time, and they get in the way: a new field cannot be added to a type that derives `Hash` unless the field's type is `Hash` too, even when nothing hashes the type any more.
 
 `cargo underive` reports the derives a workspace can do without.
@@ -22,6 +20,14 @@ src/config.rs:8  Settings  Clone
 37 of 214 derives can be removed
 run `cargo underive --fix` to remove them
 ```
+
+## Install
+
+```text
+cargo install cargo-underive --locked
+```
+
+It needs Rust 1.89 or later to build, and `git` on the path to run.
 
 ## Usage
 
@@ -54,6 +60,10 @@ It leaves alone what one compile cannot answer for:
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
 
 After `--fix`, an import that only a removed derive used (`use serde::Serialize;`) is left behind, and `cargo check` warns about it.
+
+Where warnings are errors (`RUSTFLAGS="-D warnings"`, `#![deny(warnings)]`), that leftover import fails the compile, and the derives that leave one behind are kept as if they were used. Run it without denied warnings to find them.
+
+The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md).
 
 ## License
 
