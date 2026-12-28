@@ -394,6 +394,39 @@ fn a_target_that_is_not_installed_is_an_error() {
 }
 
 #[test]
+fn verbose_shows_the_errors_that_were_not_read() {
+    // Without `Clone`, `value.clone()` copies the reference, and the error is a mismatch
+    // in the return type that says nothing about `Clone`.
+    let copy = Copy::of("basic", "verbose");
+    let source = "\
+#![allow(dead_code)]
+#[derive(Clone)]
+pub struct Plain(u8);
+
+pub fn copies(all: &[Plain]) -> Vec<Plain> {
+    let mut out = Vec::new();
+    for value in all {
+        out.push(value.clone());
+    }
+    out
+}
+";
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+    let run = copy.underive(&["--allow-dirty", "--verbose"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("put back on a guess\n    not read: E0308: mismatched types (src"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("lib.rs:9)\n"), "{}", run.stderr);
+
+    let quiet = copy.underive(&["--allow-dirty"]);
+    assert!(!quiet.stderr.contains("not read"), "{}", quiet.stderr);
+}
+
+#[test]
 fn a_tree_outside_git_is_refused() {
     let copy = Copy::of("basic", "no-git");
     let before = copy.read("src/lib.rs");

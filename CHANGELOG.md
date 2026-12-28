@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.4.0 (2026-12-28)
 
 - `--target <TRIPLE>` also compiles for that platform, so that a derive only `#[cfg(windows)]` code uses is not reported from Linux.
 - `--verbose` prints the compiler errors that a round could not read and had to guess about.

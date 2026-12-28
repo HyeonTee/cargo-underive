@@ -173,12 +173,23 @@ fn run(args: &Args) -> Result<bool, String> {
         return Ok(false);
     }
     let files: BTreeSet<&PathBuf> = candidates.iter().map(|c| &c.file).collect();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
     note(format!(
-        "{} candidate derives in {} files",
+        "{} candidate derive{} in {} file{}",
         candidates.len(),
-        files.len()
+        plural(candidates.len()),
+        files.len(),
+        plural(files.len())
     ));
 
+    // Paths are shown from the current directory when the workspace is under it.
+    let base = workspace::resolved(&here).unwrap_or(here);
+    let base = if workspace.root.starts_with(&base) {
+        base
+    } else {
+        workspace.root.clone()
+    };
+    let base_prefix = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
     let mut tree = Tree::new(&workspace, baseline.checks.clone());
     let found = {
         let mut guarded = Guarded { tree: &mut tree };
@@ -186,7 +197,7 @@ fn run(args: &Args) -> Result<bool, String> {
             note(describe(round));
             if args.verbose {
                 for error in &round.unread {
-                    eprintln!("    not read: {error}");
+                    eprintln!("    not read: {}", error.replace(&base_prefix, ""));
                 }
             }
         };
@@ -237,12 +248,6 @@ fn run(args: &Args) -> Result<bool, String> {
         println!("{}", report::json(&result));
         return Ok(!unused.is_empty());
     }
-    let base = workspace::resolved(&here).unwrap_or(here);
-    let base = if workspace.root.starts_with(&base) {
-        base
-    } else {
-        workspace.root.clone()
-    };
     print!("{}", report::list(&unused, &base));
     if !unused.is_empty() {
         println!();
