@@ -65,6 +65,8 @@ It leaves alone what those compiles cannot answer for:
 - derives inside macros and behind `cfg_attr`;
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
 
+After `--fix`, a second run can find a few more: a derived `Eq` on a struct needs `Eq` on its fields' types, so those only become unused once it is gone.
+
 `--fix` also removes the imports that the removed derives leave unused, such as `use serde::Serialize;`. An import that was unused before is not touched.
 
 Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do not get in the way: while it compiles, the lints of the workspace's crates are capped at warnings.

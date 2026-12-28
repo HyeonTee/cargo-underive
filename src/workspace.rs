@@ -28,14 +28,14 @@ pub fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 
 /// One derive in the workspace: a file, by its index in [`Workspace::files`], and the
 /// derive in that file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeriveId {
     pub file: usize,
     pub at: DeriveRef,
 }
 
 /// A derive that may be removed (see the glossary).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Candidate {
     pub id: DeriveId,
     pub type_name: String,
@@ -46,7 +46,6 @@ pub struct Candidate {
 }
 
 /// A source file that has at least one derive attribute on a type.
-#[derive(Debug)]
 pub struct SourceFile {
     /// Absolute, with links resolved.
     pub path: PathBuf,
@@ -59,7 +58,6 @@ pub struct SourceFile {
     pub manifest: PathBuf,
 }
 
-#[derive(Debug)]
 pub struct Workspace {
     /// The directory of the workspace's `Cargo.toml`, with links resolved.
     pub root: PathBuf,

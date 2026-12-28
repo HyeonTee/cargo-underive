@@ -11,7 +11,7 @@ use syn::visit::{self, Visit};
 use syn::{AttrStyle, Attribute, Fields, Meta, Path, Token, Visibility};
 
 /// A trait whose derive cargo-underive handles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trait {
     Debug,
     Clone,
@@ -78,7 +78,7 @@ impl Trait {
 }
 
 /// The kinds of helper attribute that are removed with their derive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Helper {
     /// `#[serde(...)]`, for `Serialize` and `Deserialize`.
     Serde,
@@ -141,7 +141,7 @@ impl Condition {
 }
 
 /// A struct, enum or union that has at least one derive attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
     /// Written with plain `pub`. `pub(crate)` and the like are not public (ADR-0003).
@@ -154,7 +154,7 @@ pub struct TypeDecl {
 }
 
 /// One `#[derive(...)]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct DeriveAttr {
     /// From `#` to `]`.
     pub span: Range<usize>,
@@ -164,7 +164,7 @@ pub struct DeriveAttr {
 }
 
 /// One trait named in a derive attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct DerivedTrait {
     /// As written, without whitespace: `Clone` or `serde::Serialize`.
     pub path: String,
@@ -173,7 +173,7 @@ pub struct DerivedTrait {
     pub span: Range<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct HelperAttr {
     pub kind: Helper,
     /// From `#` to `]`.

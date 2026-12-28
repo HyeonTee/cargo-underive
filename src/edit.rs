@@ -10,7 +10,7 @@ use crate::scan::{DeriveAttr, TypeDecl};
 
 /// One derive in a scanned file: the type, the derive attribute on it, and the trait in
 /// that attribute, each by its index in the result of [`crate::scan::scan`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeriveRef {
     pub ty: usize,
     pub attr: usize,

@@ -11,7 +11,7 @@ use crate::imports::{self, Key};
 use crate::workspace::{Seen, Workspace};
 
 /// The check configurations the user asked for on top of the automatic ones.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Request {
     /// One more configuration for each list: `--features a,b`.
     pub features: Vec<String>,

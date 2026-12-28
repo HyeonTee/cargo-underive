@@ -12,7 +12,7 @@ use crate::check::Diagnostic;
 use crate::scan::Trait;
 
 /// A type that an error says must implement a trait.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq)]
 pub struct Need {
     /// A name from the error. It may be any identifier of a type expression, such as `Vec`
     /// in `Vec<Order>`: the caller keeps the names it knows.

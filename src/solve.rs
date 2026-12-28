@@ -15,7 +15,7 @@ use crate::scan::Trait;
 use crate::workspace::{Build, BuildError, Candidate, DeriveId};
 
 /// What a round did after its compile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
     /// The compile succeeded.
     Compiled,
@@ -30,7 +30,7 @@ pub enum Step {
 }
 
 /// One compile, for showing progress.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Round {
     pub number: usize,
     /// How many candidates were removed in this compile.
@@ -41,7 +41,6 @@ pub struct Round {
     pub restored: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub struct Found {
     pub unused: BTreeSet<DeriveId>,
     pub rounds: usize,

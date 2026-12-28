@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.2.0 (2026-12-28)
 
 - `--fix` removes the imports that the removed derives leave unused. Imports that were unused before are not touched.
 - A workspace with features is also compiled with all features. A derive that is only used behind a feature is no longer reported, and types behind a feature are examined. `--features` and `--no-default-features` add more check configurations.
