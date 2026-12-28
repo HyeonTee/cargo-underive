@@ -162,62 +162,114 @@ pub fn clean(
         .iter()
         .map(|&i| workspace.files[i].path.clone())
         .collect();
-    let (cuts, _) = cuts(&warnings, known, &paths);
-
-    // For each file that is cleaned: its index, and its text before and after.
-    let mut cleaned: BTreeMap<PathBuf, (usize, String, String)> = BTreeMap::new();
-    for &index in edited {
-        let path = &workspace.files[index].path;
-        let Some(ranges) = cuts.get(path) else {
-            continue;
-        };
-        let before = std::fs::read_to_string(path).map_err(|e| BuildError::Io(path.clone(), e))?;
-        let after = apply(&before, ranges);
-        if after != before {
-            cleaned.insert(path.clone(), (index, before, after));
-        }
-    }
+    let index_of: BTreeMap<&PathBuf, usize> = edited
+        .iter()
+        .map(|&i| (&workspace.files[i].path, i))
+        .collect();
     let write = |path: &PathBuf, text: &str| {
         std::fs::write(path, text).map_err(|e| BuildError::Io(path.clone(), e))
     };
-    for (path, (_, _, after)) in &cleaned {
-        write(path, after)?;
-    }
 
-    while !cleaned.is_empty() {
-        let edited: Vec<(&PathBuf, &PathBuf)> = cleaned
+    // The text of each file as `--fix` left it, and what is on disk now.
+    let mut original: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut on_disk: BTreeMap<PathBuf, String> = BTreeMap::new();
+    // The warnings whose imports stay after all.
+    let mut given_up: BTreeSet<Key> = BTreeSet::new();
+    loop {
+        let wanted: Vec<Diagnostic> = warnings
             .iter()
-            .map(|(path, (index, _, _))| (path, &workspace.files[*index].manifest))
+            .filter(|w| key(w).is_some_and(|key| !given_up.contains(&key)))
+            .cloned()
             .collect();
-        let mut touch = || {
-            cleaned
-                .iter()
-                .try_for_each(|(path, (_, _, after))| write(path, after))
-        };
-        let verified = workspace::run_all_after_edit(checks, &edited, &mut touch)?;
-        if verified.success {
-            break;
-        }
-        // Give the imports back where the errors are, or everywhere if they are elsewhere.
-        let mut broken: BTreeSet<PathBuf> = verified
-            .errors
-            .iter()
-            .flat_map(|e| &e.spans)
-            .filter(|span| span.is_primary && cleaned.contains_key(&span.file_name))
-            .map(|span| span.file_name.clone())
-            .collect();
-        if broken.is_empty() {
-            broken = cleaned.keys().cloned().collect();
-        }
-        for path in broken {
-            if let Some((_, before, _)) = cleaned.remove(&path) {
-                write(&path, &before)?;
+        let (cuts, answered) = cuts(&wanted, known, &paths);
+        for (path, ranges) in &cuts {
+            if !original.contains_key(path) {
+                let text =
+                    std::fs::read_to_string(path).map_err(|e| BuildError::Io(path.clone(), e))?;
+                on_disk.insert(path.clone(), text.clone());
+                original.insert(path.clone(), text);
+            }
+            let after = apply(&original[path], ranges);
+            if on_disk[path] != after {
+                write(path, &after)?;
+                on_disk.insert(path.clone(), after);
             }
         }
-    }
+        // A file that has no cuts left goes back to how it was.
+        for (path, text) in &original {
+            if !cuts.contains_key(path) && on_disk[path] != *text {
+                write(path, text)?;
+                on_disk.insert(path.clone(), text.clone());
+            }
+        }
+        let changed: Vec<(&PathBuf, &PathBuf)> = original
+            .keys()
+            .map(|path| (path, &workspace.files[index_of[path]].manifest))
+            .collect();
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let mut touch = || {
+            on_disk
+                .iter()
+                .try_for_each(|(path, text)| write(path, text))
+        };
+        let verified = workspace::run_all_after_edit(checks, &changed, &mut touch)?;
+        if verified.success {
+            return Ok(answered);
+        }
 
-    let kept: BTreeSet<PathBuf> = cleaned.into_keys().collect();
-    Ok(self::cuts(&warnings, known, &kept).1)
+        // Keep the imports the errors ask for by name. If they name none, keep the imports
+        // of the files the errors are in, or all of them if the errors are elsewhere.
+        let applied: Vec<Key> = wanted
+            .iter()
+            .filter_map(key)
+            .filter(|key| cuts.contains_key(&key.0))
+            .collect();
+        let missing: BTreeSet<String> = verified
+            .errors
+            .iter()
+            .flat_map(|e| names(&e.message))
+            .collect();
+        let mut back: Vec<Key> = applied
+            .iter()
+            .filter(|key| !names(&key.1).is_disjoint(&missing))
+            .cloned()
+            .collect();
+        if back.is_empty() {
+            let broken: BTreeSet<&PathBuf> = verified
+                .errors
+                .iter()
+                .flat_map(|e| &e.spans)
+                .filter(|span| span.is_primary)
+                .map(|span| &span.file_name)
+                .collect();
+            back = applied
+                .iter()
+                .filter(|key| broken.contains(&key.0))
+                .cloned()
+                .collect();
+        }
+        if back.is_empty() {
+            back = applied;
+        }
+        given_up.extend(back);
+    }
+}
+
+/// The names between backticks in a compiler message, each without its path: `Hash` for
+/// `std::hash::Hash`, and `B` for `a::A as B`.
+fn names(message: &str) -> BTreeSet<String> {
+    message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|quoted| {
+            let name = quoted.rsplit(" as ").next()?.rsplit("::").next()?.trim();
+            let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+            is_name.then(|| name.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -359,6 +411,23 @@ mod tests {
             apply(crlf, &set(&[(13, 24)])),
             "//! Docs.\r\n\r\npub struct B;\r\n"
         );
+    }
+
+    #[test]
+    fn the_names_of_a_message_are_read_without_their_paths() {
+        let read = |message: &str| names(message).into_iter().collect::<Vec<_>>();
+        assert_eq!(read("unused import: `std::hash::Hash`"), ["Hash"]);
+        assert_eq!(
+            read("unused imports: `Deserialize` and `Serialize`"),
+            ["Deserialize", "Serialize"]
+        );
+        assert_eq!(read("unused import: `a::A as B`"), ["B"]);
+        assert_eq!(read("cannot find trait `Debug` in this scope"), ["Debug"]);
+        assert_eq!(
+            read("mismatched types: expected `&str`, found `Vec<u8>`"),
+            [] as [&str; 0]
+        );
+        assert_eq!(read("no backticks here"), [] as [&str; 0]);
     }
 
     #[test]

@@ -152,7 +152,42 @@ pub fn attribute_loosely(diagnostic: &Diagnostic) -> Vec<Need> {
             found.insert((name.to_owned(), tr));
         }
     }
+    for name in cloned_references(diagnostic) {
+        found.insert((name.to_owned(), Trait::Clone));
+    }
     with_definitions(diagnostic, found)
+}
+
+/// The types behind the references of a type mismatch that differs only by them: expected
+/// `Vec<Order>`, found `Vec<&Order>`.
+///
+/// `order.clone()` on a `&Order` copies the reference when `Order` is not `Clone`, and the
+/// error then shows up wherever the value is used, without a word about `Clone`.
+fn cloned_references(diagnostic: &Diagnostic) -> Vec<&str> {
+    let mut names = Vec::new();
+    if diagnostic.message != "mismatched types" {
+        return names;
+    }
+    for d in diagnostic.with_children() {
+        let labels = d.spans.iter().filter_map(|s| s.label.as_deref());
+        for text in std::iter::once(d.message.as_str()).chain(labels) {
+            let types = quoted(text);
+            for with_references in types.iter().filter(|t| t.contains('&')) {
+                let without = with_references.replace('&', "");
+                if !types.iter().any(|t| **t == without) {
+                    continue;
+                }
+                // After each `&` comes a path. Its last segment is the name.
+                for after in with_references.split('&').skip(1) {
+                    let end = after
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                        .unwrap_or(after.len());
+                    names.extend(after[..end].rsplit("::").next().filter(|n| !n.is_empty()));
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Adds the defining file to each need, where a span of the error shows the definition.
@@ -295,6 +330,28 @@ mod tests {
 
     fn pairs(needs: &[Need]) -> Vec<(&str, Trait)> {
         needs.iter().map(|n| (n.type_name.as_str(), n.tr)).collect()
+    }
+
+    #[test]
+    fn a_mismatch_by_a_reference_is_loosely_about_clone() {
+        // What `rounds.push(r.clone())` gives when `Round` is not `Clone`.
+        let mut error = diagnostic("mismatched types");
+        error.children.push(diagnostic(
+            "expected struct `Vec<solve::Round>`\n   found struct `Vec<&solve::Round>`",
+        ));
+        assert!(attribute(&error).is_empty());
+        let needs: Vec<_> = attribute_loosely(&error)
+            .into_iter()
+            .map(|n| (n.type_name, n.tr))
+            .collect();
+        assert_eq!(needs, [("Round".to_owned(), Trait::Clone)]);
+
+        // A mismatch that is not only about references says nothing.
+        let mut other = diagnostic("mismatched types");
+        other.children.push(diagnostic(
+            "expected struct `Vec<Round>`\n   found struct `Vec<&Step>`",
+        ));
+        assert!(attribute_loosely(&other).is_empty());
     }
 
     #[test]

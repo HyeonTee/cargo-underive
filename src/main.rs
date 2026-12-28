@@ -234,11 +234,11 @@ fn run(args: &Args) -> Result<bool, String> {
     );
     if imports_removed > 0 {
         let imports = if imports_removed == 1 {
-            "import"
+            "import that was"
         } else {
-            "imports"
+            "imports that were"
         };
-        println!("removed {imports_removed} {imports} that were left unused");
+        println!("removed {imports_removed} {imports} left unused");
     }
     if !unused.is_empty() && !args.fix && !args.quiet {
         eprintln!("run `cargo underive --fix` to remove them");

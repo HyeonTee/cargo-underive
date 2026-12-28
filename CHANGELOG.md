@@ -2,6 +2,12 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- One run finds what used to take two. After a search that had to bisect, the derives it put back are tried again, since some were only needed by derives that turned out to be unused.
+- A type mismatch that differs only by a reference (`Vec<&Order>` where `Vec<Order>` is expected) is read as a missing `Clone`, which saves the bisection for `value.clone()` on a reference.
+- When removing an unused import breaks another target, only the imports the errors name are kept. Before, the whole file kept its unused imports.
+
 ## 0.2.0 (2026-12-28)
 
 - `--fix` removes the imports that the removed derives leave unused. Imports that were unused before are not touched.

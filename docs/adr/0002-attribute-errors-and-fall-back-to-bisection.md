@@ -19,6 +19,7 @@ Errors are read to find what to restore, and the reading is never trusted to be 
 - Traits are matched by their last path segment.
 - If a round has errors but restores nothing, the search switches to bisection: it restores half of the removed candidates and compiles again, and continues until the used ones are isolated. Restoring every candidate gives back the original source, which compiles, so the search always ends.
 - A set of derives is reported as unused only after a compile without exactly that set has succeeded. Attribution decides how many compiles the search takes, never what it reports.
+- A search that had to guess looks again. A loose reading or a bisection can restore a derive that is not used: while one half is tried the other half is present, and its derives can ask for others (a derived `PartialEq` on a struct needs `PartialEq` on the types of its fields). The candidates that were still removed at the first guess and ended up restored are tried once more on top of the result, and again as long as that finds more. A search that never guessed restores only derives that are used and is not repeated. (Added in 0.3.)
 - When in doubt, restore. Reporting a used derive as unused breaks the user's build after `--fix`; keeping an unused derive only makes the report shorter.
 
 ## Alternatives considered

@@ -196,8 +196,8 @@ src/lib.rs:24  Key   Eq, Hash
 #[test]
 fn an_import_that_another_target_still_uses_is_kept() {
     // Without the derive, `Debug` is unused in the library and still used by its tests,
-    // through `use super::*`. Removing the import would break the test target, so the file
-    // gets its imports back: `Hash` too, since the cleanup is undone a file at a time.
+    // through `use super::*`. Removing the import would break the test target, so it
+    // stays. `Hash` is used by nothing and goes.
     let copy = Copy::of("basic", "imports-kept");
     let source = "\
 #![allow(dead_code)]
@@ -221,10 +221,13 @@ mod tests {
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(
         copy.read("src/lib.rs"),
-        source.replace("#[derive(Debug, Hash)]\n", "")
+        source
+            .replace("#[derive(Debug, Hash)]\n", "")
+            .replace("use std::hash::Hash;\n", "")
     );
     assert!(
-        run.stdout.ends_with("removed 2 of 2 derives\n"),
+        run.stdout
+            .ends_with("removed 2 of 2 derives\nremoved 1 import that was left unused\n"),
         "{}",
         run.stdout
     );

@@ -6,6 +6,13 @@
 //!
 //! A set of derives is returned as unused only after a compile without exactly that set has
 //! succeeded. Reading the errors only decides how many compiles that takes.
+//!
+//! A guess can restore a derive that is not used. During bisection the half that is not
+//! being tried is present, and its derives can ask for others: a derived `PartialEq` on a
+//! struct needs `PartialEq` on the types of its fields. If that half turns out to be unused,
+//! what it asked for stays restored. So after a search that had to guess, the candidates
+//! that were restored from the first guess on are tried again on top of the result, until
+//! that finds nothing more.
 
 use std::collections::BTreeSet;
 
@@ -59,13 +66,27 @@ pub fn search(
         build,
         on_round,
         rounds: 0,
+        open: None,
     };
     let all: BTreeSet<DeriveId> = candidates.iter().map(|c| c.id).collect();
-    let unused = if all.is_empty() {
+    let mut unused = if all.is_empty() {
         all
     } else {
         search.settle(&BTreeSet::new(), all)?
     };
+    // Up to its first guess a search only restores derives that are used, so only what was
+    // still removed at that point is worth another look.
+    while let Some(open) = search.open.take() {
+        let again: BTreeSet<DeriveId> = open.difference(&unused).copied().collect();
+        if again.is_empty() {
+            break;
+        }
+        let more = search.settle(&unused, again)?;
+        if more.is_empty() {
+            break;
+        }
+        unused.extend(more);
+    }
     Ok(Found {
         unused,
         rounds: search.rounds,
@@ -77,6 +98,8 @@ struct Search<'a> {
     build: &'a mut dyn Build,
     on_round: &'a mut dyn FnMut(&Round),
     rounds: usize,
+    /// What was removed, apart from the base, at the first round that had to guess.
+    open: Option<BTreeSet<DeriveId>>,
 }
 
 impl Search<'_> {
@@ -110,6 +133,7 @@ impl Search<'_> {
             if restore.is_empty() {
                 restore = self.named(&outcome.errors, &trying, attribute::attribute_loosely);
                 round.step = Step::RestoredLoosely;
+                self.open.get_or_insert_with(|| trying.clone());
             }
             if !restore.is_empty() {
                 round.restored = restore.len();
@@ -121,6 +145,7 @@ impl Search<'_> {
                 continue;
             }
 
+            self.open.get_or_insert_with(|| trying.clone());
             if trying.len() == 1 {
                 round.step = Step::Isolated;
                 round.restored = 1;
@@ -402,6 +427,42 @@ mod tests {
         });
         let expected: BTreeSet<DeriveId> = (0..12).filter(|&n| n != 2 && n != 9).map(id).collect();
         assert_eq!(found.unused, expected);
+    }
+
+    #[test]
+    fn a_derive_that_bisection_restored_for_an_unused_one_is_found_in_the_end() {
+        // 3 is used and silent. 0 is only needed while 2 is there, and 2 is unused: think
+        // of `PartialEq` on a field's type and on the struct. Bisection tries 0 while 2 is
+        // present and restores it.
+        let world = |removed: &BTreeSet<DeriveId>| {
+            if removed.contains(&id(3)) {
+                vec![error("no type here".into())]
+            } else if removed.contains(&id(0)) && !removed.contains(&id(2)) {
+                vec![error("`T0` doesn't implement `Clone`".into())]
+            } else {
+                Vec::new()
+            }
+        };
+        let (found, rounds, builds) = run(4, world);
+        assert_eq!(found.unused, ids(&[0, 1, 2]));
+        // The first search ends with 1 and 2; the second look adds 0.
+        assert!(builds.contains(&ids(&[1, 2])));
+        assert!(rounds.len() <= 10, "{} compiles", rounds.len());
+    }
+
+    #[test]
+    fn a_search_that_never_guessed_is_not_repeated() {
+        let mut compiles = 0;
+        let (found, rounds, _) = run(3, |removed| {
+            compiles += 1;
+            if removed.contains(&id(1)) {
+                vec![error("`T1` doesn't implement `Clone`".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(found.unused, ids(&[0, 2]));
+        assert_eq!(rounds.len(), 2);
     }
 
     #[test]
