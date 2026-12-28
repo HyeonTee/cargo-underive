@@ -1,19 +1,299 @@
-#[allow(dead_code, reason = "used once the search is written")]
+//! `cargo underive`: find the derives that nothing uses, and remove them.
+
 mod attribute;
-#[allow(dead_code, reason = "used once the search is written")]
 mod check;
-#[allow(dead_code, reason = "used once the search is written")]
 mod edit;
-#[allow(dead_code, reason = "used once the search is written")]
+mod report;
 mod scan;
-#[allow(dead_code, reason = "used once the search is written")]
 mod solve;
 #[cfg(test)]
 mod testutil;
-#[allow(dead_code, reason = "used once the search is written")]
 mod workspace;
 
-fn main() {
-    eprintln!("cargo-underive is not usable yet. See the README for the plan.");
-    std::process::exit(2);
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::Parser;
+
+use crate::check::{Check, Outcome};
+use crate::solve::{Round, Step};
+use crate::workspace::{Build, BuildError, Candidate, DeriveId, Tree, Workspace};
+
+/// Find the derives that nothing uses, and remove them.
+///
+/// Every candidate derive is removed and the workspace is compiled; the derives the
+/// compiler asks for are put back, until it compiles. What is still removed is unused.
+/// The source files are edited in place while this runs and are put back at the end,
+/// unless --fix is given.
+#[derive(Parser)]
+#[command(name = "cargo-underive", bin_name = "cargo underive", version)]
+struct Args {
+    /// Remove the unused derives from the source files.
+    #[arg(long)]
+    fix: bool,
+
+    /// Run even when the working tree has uncommitted changes or is not in git.
+    #[arg(long)]
+    allow_dirty: bool,
+
+    /// The Cargo.toml of the workspace to search. The default is the one of the
+    /// current directory.
+    #[arg(long, value_name = "PATH")]
+    manifest_path: Option<PathBuf>,
+
+    /// Print only the unused derives.
+    #[arg(long, short)]
+    quiet: bool,
+}
+
+/// Set by Ctrl-C. The search stops before its next compile and the files are put back.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// What the run found, as an exit code: 0 for nothing unused or fixed, 1 for unused derives
+/// that were only reported, 2 for an error.
+fn main() -> ExitCode {
+    // cargo runs `cargo-underive underive ...`.
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|arg| arg == "underive") {
+        argv.remove(1);
+    }
+    let args = Args::parse_from(argv);
+    match run(&args) {
+        Ok(found_unused) if found_unused && !args.fix => ExitCode::from(1),
+        Ok(_) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                ExitCode::from(130)
+            } else {
+                ExitCode::from(2)
+            }
+        }
+    }
+}
+
+/// Returns whether unused derives were found.
+fn run(args: &Args) -> Result<bool, String> {
+    let note = |text: String| {
+        if !args.quiet {
+            eprintln!("{text}");
+        }
+    };
+    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    let start = match &args.manifest_path {
+        Some(manifest) => manifest
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf(),
+        None => here.clone(),
+    };
+    let workspace = Workspace::load(&start).map_err(|e| e.to_string())?;
+    for (path, why) in &workspace.skipped {
+        eprintln!("warning: skipped {}: {why}", path.display());
+    }
+    if !args.allow_dirty {
+        require_clean_tree(&workspace.root)?;
+    }
+    // After this, Ctrl-C no longer ends the process, so the files can be put back.
+    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)).map_err(|e| e.to_string())?;
+
+    note("checking the workspace as it is".to_owned());
+    let check = Check::new(&workspace.root);
+    let baseline = check.run().map_err(|e| e.to_string())?;
+    if !baseline.success {
+        let first = baseline.errors.first().map_or("", |e| e.message.as_str());
+        return Err(format!(
+            "the workspace does not compile as it is ({} errors, the first: {first}). \
+             Run `cargo check --workspace --all-targets` to see them.",
+            baseline.errors.len()
+        ));
+    }
+    let candidates = workspace.candidates(&baseline.compiled);
+    if candidates.is_empty() {
+        println!("there are no derives to check");
+        return Ok(false);
+    }
+    let files: BTreeSet<&PathBuf> = candidates.iter().map(|c| &c.file).collect();
+    note(format!(
+        "{} candidate derives in {} files",
+        candidates.len(),
+        files.len()
+    ));
+
+    let mut tree = Tree::new(&workspace, check);
+    let found = {
+        let mut guarded = Guarded { tree: &mut tree };
+        let mut on_round = |round: &Round| note(describe(round));
+        solve::search(&candidates, &mut guarded, &mut on_round)
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            // The files go back before the error is shown.
+            let restored = tree.restore();
+            drop(tree);
+            return Err(match restored {
+                Ok(()) => format!("{e}; the source files are as they were"),
+                Err(restore) => {
+                    format!("{e}; and the source files could not be put back: {restore}")
+                }
+            });
+        }
+    };
+
+    let unused: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| found.unused.contains(&c.id))
+        .collect();
+    if args.fix {
+        tree.keep(&found.unused).map_err(|e| e.to_string())?;
+    } else {
+        tree.restore()
+            .map_err(|e| format!("the source files could not be put back: {e}"))?;
+        drop(tree);
+    }
+
+    let base = here.canonicalize().unwrap_or(here);
+    let base = if workspace.root.starts_with(&base) {
+        base
+    } else {
+        workspace.root.clone()
+    };
+    print!("{}", report::list(&unused, &base));
+    if !unused.is_empty() {
+        println!();
+    }
+    println!(
+        "{}",
+        report::summary(unused.len(), candidates.len(), args.fix)
+    );
+    if !unused.is_empty() && !args.quiet {
+        if args.fix {
+            eprintln!(
+                "an import that only a removed derive used is now unused; `cargo check` shows it"
+            );
+        } else {
+            eprintln!("run `cargo underive --fix` to remove them");
+        }
+    }
+    Ok(!unused.is_empty())
+}
+
+/// The rule of `cargo fix` (ADR-0004): with a clean tree, `git checkout` undoes anything
+/// that goes wrong.
+fn require_clean_tree(root: &Path) -> Result<(), String> {
+    let status = Command::new("git")
+        .current_dir(root)
+        .args(["status", "--porcelain", "--", "."])
+        .stdin(Stdio::null())
+        .output();
+    match status {
+        Ok(output) if output.status.success() => {
+            let changed = String::from_utf8_lossy(&output.stdout).lines().count();
+            if changed == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the working tree has {changed} uncommitted changes, and the search edits \
+                     source files while it runs; commit or stash them, or pass --allow-dirty"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "{} is not in a git repository, so edits could not be undone with git; \
+             pass --allow-dirty to run anyway",
+            root.display()
+        )),
+    }
+}
+
+/// Stops the search at the next compile once Ctrl-C was pressed.
+struct Guarded<'a, 'w> {
+    tree: &'a mut Tree<'w>,
+}
+
+impl Build for Guarded<'_, '_> {
+    fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(BuildError::Interrupted);
+        }
+        let outcome = self.tree.build(removed);
+        // cargo is stopped by the same Ctrl-C, so what it returned is not an answer.
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(BuildError::Interrupted);
+        }
+        outcome
+    }
+}
+
+fn describe(round: &Round) -> String {
+    let Round {
+        number,
+        removed,
+        errors,
+        restored,
+        ..
+    } = round;
+    let count = |n: &usize, what: &str| format!("{n} {what}{}", if *n == 1 { "" } else { "s" });
+    let errors = count(errors, "error");
+    let restored = count(restored, "derive");
+    let what = match round.step {
+        Step::Compiled => "compiles".to_owned(),
+        Step::Restored => format!("{errors}, {restored} put back"),
+        Step::RestoredLoosely => format!("{errors}, {restored} put back on a guess"),
+        Step::Split => format!("{errors} that name no derive, trying half"),
+        Step::Isolated => format!("{errors} that name no derive, 1 derive put back"),
+    };
+    format!(
+        "round {number}: {} removed, {what}",
+        count(removed, "derive")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arguments_are_well_formed() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn a_round_is_described() {
+        let round = Round {
+            number: 3,
+            removed: 40,
+            errors: 2,
+            step: Step::Restored,
+            restored: 5,
+        };
+        assert_eq!(
+            describe(&round),
+            "round 3: 40 derives removed, 2 errors, 5 derives put back"
+        );
+        let round = Round {
+            number: 4,
+            removed: 35,
+            errors: 0,
+            step: Step::Compiled,
+            restored: 0,
+        };
+        assert_eq!(describe(&round), "round 4: 35 derives removed, compiles");
+        let round = Round {
+            number: 5,
+            removed: 1,
+            errors: 1,
+            step: Step::Restored,
+            restored: 1,
+        };
+        assert_eq!(
+            describe(&round),
+            "round 5: 1 derive removed, 1 error, 1 derive put back"
+        );
+    }
 }

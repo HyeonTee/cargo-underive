@@ -1,0 +1,246 @@
+//! Runs the built binary on copies of the fixtures.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A copy of a fixture in the system's temporary directory, deleted on drop. It is outside
+/// this repository, so that git and cargo see it on its own.
+struct Copy(PathBuf);
+
+impl Copy {
+    fn of(fixture: &str, label: &str) -> Copy {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let unique = format!("cargo-underive-cli-{label}-{}", std::process::id());
+        let to = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&to);
+        copy_dir(&from, &to);
+        Copy(to.canonicalize().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.0.join(file)).unwrap()
+    }
+
+    /// Runs `cargo-underive` in the copy.
+    fn underive(&self, args: &[&str]) -> Run {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-underive"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        Run::from(output)
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(&self.0)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap();
+        if path.is_dir() {
+            if name != "target" {
+                copy_dir(&path, &to.join(name));
+            }
+        } else {
+            std::fs::copy(&path, to.join(name)).unwrap();
+        }
+    }
+}
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl From<Output> for Run {
+    fn from(output: Output) -> Run {
+        Run {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+#[test]
+fn a_report_lists_the_unused_derives_and_leaves_the_files_alone() {
+    let copy = Copy::of("same-name", "report");
+    let before = (copy.read("src/a.rs"), copy.read("src/b.rs"));
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/a.rs:1  Wire  Debug
+src/b.rs:1  Wire  Debug, Clone
+
+3 of 4 derives can be removed
+"
+    );
+    assert!(
+        run.stderr.contains("checking the workspace as it is"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("4 candidate derives in 2 files"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("round 1: 4 derives removed"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("cargo underive --fix"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!((copy.read("src/a.rs"), copy.read("src/b.rs")), before);
+}
+
+#[test]
+fn quiet_prints_only_the_result() {
+    let copy = Copy::of("same-name", "quiet");
+    let run = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.stderr, "");
+    assert!(run.stdout.ends_with("3 of 4 derives can be removed\n"));
+}
+
+#[test]
+fn fix_removes_the_unused_derives_and_a_second_run_finds_none() {
+    let copy = Copy::of("formatting", "fix");
+    let fixed = copy.read("fixed/src/lib.rs");
+    // Called the way cargo calls a subcommand.
+    let run = copy.underive(&["underive", "--fix", "--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stdout.ends_with("removed 12 of 17 derives\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(copy.read("src/lib.rs"), fixed);
+
+    let again = copy.underive(&["--allow-dirty"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(again.stdout, "all 5 derives that were checked are used\n");
+    assert_eq!(copy.read("src/lib.rs"), fixed);
+}
+
+#[test]
+fn a_tree_outside_git_is_refused() {
+    let copy = Copy::of("basic", "no-git");
+    let before = copy.read("src/lib.rs");
+    let run = copy.underive(&[]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr.contains("not in a git repository"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("--allow-dirty"), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(copy.read("src/lib.rs"), before);
+}
+
+#[test]
+fn a_dirty_tree_is_refused_and_a_clean_one_is_searched() {
+    let copy = Copy::of("basic", "git");
+    std::fs::write(copy.path().join(".gitignore"), "target\nCargo.lock\n").unwrap();
+    copy.git(&["init", "--quiet"]);
+    copy.git(&["add", "."]);
+    copy.git(&["commit", "--quiet", "-m", "fixture"]);
+
+    let clean = copy.underive(&[]);
+    assert_eq!(clean.code, 1, "{}", clean.stderr);
+    assert!(
+        clean.stdout.ends_with("7 of 19 derives can be removed\n"),
+        "{}",
+        clean.stdout
+    );
+
+    let source = copy.read("src/lib.rs");
+    std::fs::write(
+        copy.path().join("src/lib.rs"),
+        format!("{source}\n// edited\n"),
+    )
+    .unwrap();
+    let dirty = copy.underive(&[]);
+    assert_eq!(dirty.code, 2);
+    assert!(
+        dirty.stderr.contains("1 uncommitted changes"),
+        "{}",
+        dirty.stderr
+    );
+    assert_eq!(dirty.stdout, "");
+}
+
+#[test]
+fn a_workspace_that_does_not_compile_is_refused() {
+    let copy = Copy::of("basic", "broken");
+    let source = format!(
+        "{}\nfn broken() -> u8 {{ \"text\" }}\n",
+        copy.read("src/lib.rs")
+    );
+    std::fs::write(copy.path().join("src/lib.rs"), &source).unwrap();
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr.contains("does not compile as it is"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("mismatched types"), "{}", run.stderr);
+    assert_eq!(copy.read("src/lib.rs"), source);
+}
+
+#[test]
+fn the_manifest_path_picks_the_workspace() {
+    let copy = Copy::of("visibility", "manifest-path");
+    let manifest = copy.path().join("Cargo.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-underive"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--allow-dirty", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    let run = Run::from(output);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stdout.ends_with("3 of 4 derives can be removed\n"),
+        "{}",
+        run.stdout
+    );
+    // Outside the workspace, paths are shown from its root.
+    assert!(run.stdout.starts_with("src/lib.rs:"), "{}", run.stdout);
+}

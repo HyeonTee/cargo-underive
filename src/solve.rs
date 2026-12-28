@@ -232,7 +232,6 @@ mod tests {
     fn error(message: String) -> Diagnostic {
         Diagnostic {
             message,
-            code: None,
             level: "error".into(),
             spans: Vec::new(),
             children: Vec::new(),
@@ -253,6 +252,7 @@ mod tests {
                 success: errors.is_empty(),
                 errors,
                 compiled: BTreeSet::new(),
+                rebuilt: BTreeSet::new(),
             })
         }
     }
@@ -454,10 +454,8 @@ mod tests {
                 let mut help = error("consider annotating `Wire` with `#[derive(Clone)]`".into());
                 help.spans.push(crate::check::Span {
                     file_name: "/w/src/a.rs".into(),
-                    line_start: 1,
                     is_primary: true,
                     label: None,
-                    suggested_replacement: None,
                     text: Vec::new(),
                 });
                 let mut e = error("the trait bound `Wire: Clone` is not satisfied".into());

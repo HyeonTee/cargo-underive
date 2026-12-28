@@ -39,14 +39,14 @@ pub struct SourceFile {
     pub types: Vec<TypeDecl>,
     /// The file belongs to a crate with `publish = false` (ADR-0003).
     pub closed: bool,
+    /// The `Cargo.toml` of the package the file belongs to, with links resolved.
+    pub manifest: PathBuf,
 }
 
 #[derive(Debug)]
 pub struct Workspace {
     /// The directory of the workspace's `Cargo.toml`, with links resolved.
     pub root: PathBuf,
-    /// Where cargo puts the build output of this workspace.
-    pub target_dir: PathBuf,
     pub files: Vec<SourceFile>,
     /// The `.rs` files that could not be read or parsed, each with the reason. Their
     /// derives are not looked at.
@@ -74,7 +74,6 @@ impl std::error::Error for WorkspaceError {}
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
-    target_directory: PathBuf,
     packages: Vec<Package>,
 }
 
@@ -106,20 +105,21 @@ impl Workspace {
             path.canonicalize()
                 .map_err(|e| WorkspaceError::Io(path.to_path_buf(), e))
         };
-        let mut found: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
         for package in &metadata.packages {
             let closed = package.publish.as_ref().is_some_and(|to| to.is_empty());
             let package_dir = package.manifest_path.parent().unwrap_or(Path::new("."));
             let mut paths = Vec::new();
             rust_files(&resolve(package_dir)?, true, &mut paths)?;
+            let manifest = resolve(&package.manifest_path)?;
             for path in paths {
-                found.entry(path).or_insert(closed);
+                found.entry(path).or_insert((closed, manifest.clone()));
             }
         }
 
         let mut files = Vec::new();
         let mut skipped = Vec::new();
-        for (path, closed) in found {
+        for (path, (closed, manifest)) in found {
             let source = match std::fs::read_to_string(&path) {
                 Ok(source) => source,
                 Err(e) => {
@@ -134,13 +134,13 @@ impl Workspace {
                     source,
                     types,
                     closed,
+                    manifest,
                 }),
                 Err(e) => skipped.push((path, e.to_string())),
             }
         }
         Ok(Workspace {
             root: resolve(&metadata.workspace_root)?,
-            target_dir: metadata.target_directory,
             files,
             skipped,
         })
@@ -213,6 +213,10 @@ pub trait Build {
 pub enum BuildError {
     Check(CheckError),
     Io(PathBuf, std::io::Error),
+    /// cargo took a package from its cache although its source had just been edited.
+    Stale(PathBuf),
+    /// The user asked to stop.
+    Interrupted,
 }
 
 impl std::fmt::Display for BuildError {
@@ -220,6 +224,12 @@ impl std::fmt::Display for BuildError {
         match self {
             BuildError::Check(e) => e.fmt(f),
             BuildError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            BuildError::Stale(manifest) => write!(
+                f,
+                "cargo did not rebuild {} after its source was edited, so its answer cannot be trusted",
+                manifest.display()
+            ),
+            BuildError::Interrupted => write!(f, "interrupted"),
         }
     }
 }
@@ -246,13 +256,15 @@ impl<'w> Tree<'w> {
         }
     }
 
-    /// Makes the files on disk the original ones without the derives in `removed`. A file
-    /// that already has the right content is not written, so cargo does not rebuild it.
-    pub fn write(&mut self, removed: &BTreeSet<DeriveId>) -> Result<(), BuildError> {
+    /// Makes the files on disk the original ones without the derives in `removed`, and
+    /// returns the indexes of the files it wrote. A file that already has the right content
+    /// is not written, so cargo does not rebuild it.
+    pub fn write(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Vec<usize>, BuildError> {
         let mut by_file: BTreeMap<usize, BTreeSet<DeriveRef>> = BTreeMap::new();
         for id in removed {
             by_file.entry(id.file).or_default().insert(id.at);
         }
+        let mut written = Vec::new();
         for (index, file) in self.workspace.files.iter().enumerate() {
             let wanted = by_file
                 .get(&index)
@@ -263,14 +275,39 @@ impl<'w> Tree<'w> {
                 std::fs::write(&file.path, text)
                     .map_err(|e| BuildError::Io(file.path.clone(), e))?;
                 self.edited[index] = wanted;
+                written.push(index);
             }
+        }
+        Ok(written)
+    }
+
+    /// Writes the current content of the given files again, which gives them a new
+    /// modification time.
+    fn touch(&self, files: &[usize]) -> Result<(), BuildError> {
+        for &index in files {
+            let file = &self.workspace.files[index];
+            let text = self.edited[index].as_deref().unwrap_or(&file.source);
+            std::fs::write(&file.path, text).map_err(|e| BuildError::Io(file.path.clone(), e))?;
         }
         Ok(())
     }
 
+    /// The package that cargo took from its cache although one of `written` is its source.
+    fn stale(&self, written: &[usize], outcome: &Outcome) -> Option<PathBuf> {
+        if !outcome.success {
+            // A package with an error is never taken from the cache.
+            return None;
+        }
+        written
+            .iter()
+            .map(|&index| &self.workspace.files[index].manifest)
+            .find(|manifest| !outcome.rebuilt.contains(*manifest))
+            .cloned()
+    }
+
     /// Writes the original content back.
     pub fn restore(&mut self) -> Result<(), BuildError> {
-        self.write(&BTreeSet::new())
+        self.write(&BTreeSet::new()).map(|_| ())
     }
 
     /// Leaves the files without the derives in `removed`, for `--fix`.
@@ -283,8 +320,21 @@ impl<'w> Tree<'w> {
 
 impl Build for Tree<'_> {
     fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
-        self.write(removed)?;
-        self.check.run().map_err(BuildError::Check)
+        let written = self.write(removed)?;
+        let outcome = self.check.run().map_err(BuildError::Check)?;
+        // cargo decides by modification time whether a file changed. On a file system that
+        // keeps whole seconds, an edit right after a compile can look older than it is, and
+        // cargo would then answer for the source as it was before the edit.
+        if self.stale(&written, &outcome).is_none() {
+            return Ok(outcome);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        self.touch(&written)?;
+        let outcome = self.check.run().map_err(BuildError::Check)?;
+        match self.stale(&written, &outcome) {
+            None => Ok(outcome),
+            Some(manifest) => Err(BuildError::Stale(manifest)),
+        }
     }
 }
 

@@ -265,15 +265,12 @@ fn captures<'t>(text: &'t str, parts: &[&str]) -> Vec<Vec<&'t str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::{Code, Span, SpanText};
+    use crate::check::{Span, SpanText};
     use crate::testutil;
 
     fn diagnostic(message: &str) -> Diagnostic {
         Diagnostic {
             message: message.to_owned(),
-            code: Some(Code {
-                code: "E0000".into(),
-            }),
             level: "error".into(),
             spans: Vec::new(),
             children: Vec::new(),
@@ -284,10 +281,8 @@ mod tests {
         let start = line.find(highlighted).unwrap();
         Span {
             file_name: file.into(),
-            line_start: 1,
             is_primary: true,
             label: label.map(str::to_owned),
-            suggested_replacement: None,
             text: vec![SpanText {
                 text: line.to_owned(),
                 highlight_start: line[..start].chars().count() + 1,
@@ -560,7 +555,7 @@ mod tests {
             };
             if !named(attribute(&error)) {
                 assert!(!named(attribute_loosely(&error)));
-                unattributed.push((fixture, error.code().unwrap().to_owned(), error.message));
+                unattributed.push((fixture, error.message));
             }
         }
         // `assert_eq!(level, { level })` once `Level` is `Clone` again but not `Copy`: the
@@ -569,7 +564,6 @@ mod tests {
             unattributed,
             [(
                 "copy".to_owned(),
-                "E0505".to_owned(),
                 "cannot move out of `level` because it is borrowed".to_owned()
             )]
         );

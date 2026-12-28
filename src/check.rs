@@ -12,7 +12,6 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Diagnostic {
     pub message: String,
-    pub code: Option<Code>,
     pub level: String,
     #[serde(default)]
     pub spans: Vec<Span>,
@@ -21,18 +20,11 @@ pub struct Diagnostic {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Code {
-    pub code: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct Span {
     /// Absolute once [`Check::run`] returns it.
     pub file_name: PathBuf,
-    pub line_start: usize,
     pub is_primary: bool,
     pub label: Option<String>,
-    pub suggested_replacement: Option<String>,
     #[serde(default)]
     pub text: Vec<SpanText>,
 }
@@ -47,11 +39,6 @@ pub struct SpanText {
 }
 
 impl Diagnostic {
-    /// The error code, such as `E0277`.
-    pub fn code(&self) -> Option<&str> {
-        self.code.as_ref().map(|c| c.code.as_str())
-    }
-
     /// This diagnostic and everything below it, parents first.
     pub fn with_children(&self) -> Vec<&Diagnostic> {
         let mut all = vec![self];
@@ -89,6 +76,9 @@ pub struct Outcome {
     /// dependency files list them. A file of the workspace that is missing here was not
     /// part of any target, or sits behind a `#[cfg]` that was off.
     pub compiled: BTreeSet<PathBuf>,
+    /// The manifests of the packages of which cargo compiled a target in this run, and did
+    /// not take it from its cache.
+    pub rebuilt: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -142,7 +132,11 @@ impl Check {
         }
         let output = command.output().map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let (mut errors, artifacts) = parse(&stdout);
+        let Parsed {
+            mut errors,
+            artifacts,
+            rebuilt,
+        } = parse(&stdout);
         for error in &mut errors {
             make_absolute(error, &self.root);
         }
@@ -166,6 +160,7 @@ impl Check {
             success,
             errors,
             compiled,
+            rebuilt,
         })
     }
 }
@@ -173,16 +168,19 @@ impl Check {
 /// Reads cargo's JSON output: the error diagnostics, and the files of the artifacts.
 /// Lines that are neither are skipped, and so is a diagnostic cargo repeats for a second
 /// target.
-fn parse(stdout: &str) -> (Vec<Diagnostic>, Vec<PathBuf>) {
+fn parse(stdout: &str) -> Parsed {
     #[derive(Deserialize)]
     struct Line {
         reason: String,
         message: Option<serde_json::Value>,
         #[serde(default)]
         filenames: Vec<PathBuf>,
+        manifest_path: Option<PathBuf>,
+        fresh: Option<bool>,
     }
     let mut errors = Vec::new();
     let mut artifacts = Vec::new();
+    let mut rebuilt = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
     for line in stdout.lines() {
         let Ok(parsed) = serde_json::from_str::<Line>(line) else {
@@ -190,6 +188,9 @@ fn parse(stdout: &str) -> (Vec<Diagnostic>, Vec<PathBuf>) {
         };
         if parsed.reason == "compiler-artifact" {
             artifacts.extend(parsed.filenames);
+            if let (Some(manifest), Some(false)) = (parsed.manifest_path, parsed.fresh) {
+                rebuilt.insert(manifest.canonicalize().unwrap_or(manifest));
+            }
         }
         if parsed.reason != "compiler-message" {
             continue;
@@ -205,7 +206,18 @@ fn parse(stdout: &str) -> (Vec<Diagnostic>, Vec<PathBuf>) {
             errors.push(diagnostic);
         }
     }
-    (errors, artifacts)
+    Parsed {
+        errors,
+        artifacts,
+        rebuilt,
+    }
+}
+
+struct Parsed {
+    errors: Vec<Diagnostic>,
+    /// The files of every artifact, fresh or not.
+    artifacts: Vec<PathBuf>,
+    rebuilt: BTreeSet<PathBuf>,
 }
 
 /// The dependency file the compiler wrote next to an artifact: `deps/libfoo-1a2b.rmeta`
@@ -246,7 +258,9 @@ mod tests {
     #[test]
     fn errors_are_read_and_everything_else_is_skipped() {
         let stdout = concat!(
-            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x"},"filenames":["/t/debug/deps/libx-1a.rmeta"]}"#,
+            r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x"},"filenames":["/t/debug/deps/libx-1a.rmeta"],"manifest_path":"/w/Cargo.toml","fresh":false}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","filenames":[],"manifest_path":"/dep/Cargo.toml","fresh":true}"#,
             "\n",
             r#"{"reason":"compiler-message","message":{"message":"unused variable","code":null,"level":"warning","spans":[],"children":[]}}"#,
             "\n",
@@ -256,12 +270,15 @@ mod tests {
             r#"{"reason":"build-finished","success":false}"#,
             "\n",
         );
-        let (errors, artifacts) = parse(stdout);
+        let Parsed {
+            errors,
+            artifacts,
+            rebuilt,
+        } = parse(stdout);
         assert_eq!(artifacts, [PathBuf::from("/t/debug/deps/libx-1a.rmeta")]);
+        assert_eq!(rebuilt, BTreeSet::from([PathBuf::from("/w/Cargo.toml")]));
         assert_eq!(errors.len(), 1);
         let error = &errors[0];
-        assert_eq!(error.code(), Some("E0277"));
-        assert_eq!(error.spans[0].line_start, 3);
         assert_eq!(error.spans[0].label.as_deref(), Some("here"));
         assert_eq!(error.spans[0].text[0].highlighted(), "a");
         assert_eq!(error.with_children().len(), 2);
@@ -270,7 +287,7 @@ mod tests {
     #[test]
     fn a_repeated_error_is_kept_once() {
         let line = r#"{"reason":"compiler-message","message":{"message":"m","code":null,"level":"error","spans":[],"children":[]}}"#;
-        assert_eq!(parse(&format!("{line}\n{line}\n")).0.len(), 1);
+        assert_eq!(parse(&format!("{line}\n{line}\n")).errors.len(), 1);
     }
 
     #[test]
