@@ -2,6 +2,7 @@
 
 mod attribute;
 mod check;
+mod configure;
 mod edit;
 mod imports;
 mod report;
@@ -44,7 +45,22 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
 
-    /// Print only the unused derives.
+    /// Also compile with these features, as one more check configuration. A derive is
+    /// unused only if the workspace compiles without it in every configuration. The
+    /// default features are always compiled, and so are all features together when the
+    /// workspace has any. May be given more than once.
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
+
+    /// Also compile without the default features, as one more check configuration.
+    #[arg(long)]
+    no_default_features: bool,
+
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+
+    /// Print only the result.
     #[arg(long, short)]
     quiet: bool,
 }
@@ -109,18 +125,39 @@ fn run(args: &Args) -> Result<bool, String> {
         lint_cap: std::env::current_exe().ok(),
         ..Check::new(&workspace.root)
     };
-    let baseline = check.run().map_err(|e| e.to_string())?;
-    if !baseline.success {
-        let first = baseline.errors.first().map_or("", |e| e.message.as_str());
-        return Err(format!(
-            "the workspace does not compile as it is ({} errors, the first: {first}). \
-             Run `cargo check --workspace --all-targets` to see them.",
-            baseline.errors.len()
+    let request = configure::Request {
+        features: args.features.clone(),
+        no_default_features: args.no_default_features,
+    };
+    let baseline = configure::baseline(&workspace, &check, &request).map_err(|e| {
+        format!("{e}. Run `cargo check --workspace --all-targets` to see the errors.")
+    })?;
+    for why in &baseline.left_out {
+        eprintln!("warning: {why}");
+    }
+    let configurations: Vec<String> = baseline.checks.iter().map(|c| c.features.name()).collect();
+    if configurations.len() > 1 {
+        note(format!(
+            "compiling with {}",
+            configurations.join(", and with ")
         ));
     }
-    let candidates = workspace.candidates(&baseline.compiled);
+    let candidates = workspace.candidates(&baseline.seen);
+    let empty = report::Result {
+        workspace_root: &workspace.root,
+        configurations: &configurations,
+        candidates: candidates.len(),
+        rounds: 0,
+        fixed: args.fix,
+        imports_removed: 0,
+        unused: Vec::new(),
+    };
     if candidates.is_empty() {
-        println!("there are no derives to check");
+        if args.json {
+            println!("{}", report::json(&empty));
+        } else {
+            println!("there are no derives to check");
+        }
         return Ok(false);
     }
     let files: BTreeSet<&PathBuf> = candidates.iter().map(|c| &c.file).collect();
@@ -130,8 +167,7 @@ fn run(args: &Args) -> Result<bool, String> {
         files.len()
     ));
 
-    let known_imports = imports::keys(&baseline.unused_imports);
-    let mut tree = Tree::new(&workspace, check.clone());
+    let mut tree = Tree::new(&workspace, baseline.checks.clone());
     let found = {
         let mut guarded = Guarded { tree: &mut tree };
         let mut on_round = |round: &Round| note(describe(round));
@@ -162,7 +198,8 @@ fn run(args: &Args) -> Result<bool, String> {
         if !unused.is_empty() {
             note("removing the imports that are left unused".to_owned());
             let edited: BTreeSet<usize> = found.unused.iter().map(|id| id.file).collect();
-            imports_removed = imports::clean(&check, &workspace, &edited, &known_imports)
+            let known = &baseline.known_imports;
+            imports_removed = imports::clean(&baseline.checks, &workspace, &edited, known)
                 .map_err(|e| format!("the derives are removed, but not the unused imports: {e}"))?;
         }
     } else {
@@ -171,6 +208,16 @@ fn run(args: &Args) -> Result<bool, String> {
         drop(tree);
     }
 
+    if args.json {
+        let result = report::Result {
+            rounds: found.rounds,
+            imports_removed,
+            unused: unused.clone(),
+            ..empty
+        };
+        println!("{}", report::json(&result));
+        return Ok(!unused.is_empty());
+    }
     let base = workspace::resolved(&here).unwrap_or(here);
     let base = if workspace.root.starts_with(&base) {
         base

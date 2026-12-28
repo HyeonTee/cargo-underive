@@ -128,23 +128,41 @@ pub fn apply(text: &str, cuts: &BTreeSet<(usize, usize)>) -> String {
 /// has just edited, and returns how many warnings that answered.
 ///
 /// The workspace is compiled before, to get the warnings, and after, to see that it still
-/// compiles. An import can be unused in one target and used in another, such as a library's
-/// own tests. A file whose cleanup breaks the compile gets its imports back.
+/// compiles. An import is removed when every check configuration that compiles its file
+/// warns about it. It can still be unused in one target and used in another, such as a
+/// library's own tests, so a file whose cleanup breaks a compile gets its imports back.
 pub fn clean(
-    check: &Check,
+    checks: &[Check],
     workspace: &Workspace,
     edited: &BTreeSet<usize>,
     known: &BTreeSet<Key>,
 ) -> Result<usize, BuildError> {
-    let outcome = check.run().map_err(BuildError::Check)?;
-    if !outcome.success {
-        return Ok(0);
+    let mut outcomes = Vec::new();
+    for check in checks {
+        let outcome = check.run().map_err(BuildError::Check)?;
+        if !outcome.success {
+            return Ok(0);
+        }
+        outcomes.push(outcome);
     }
+    let everywhere = |warning: &&Diagnostic| {
+        key(warning).is_some_and(|key| {
+            outcomes
+                .iter()
+                .all(|o| !o.compiled.contains(&key.0) || keys(&o.unused_imports).contains(&key))
+        })
+    };
+    let warnings: Vec<Diagnostic> = outcomes
+        .iter()
+        .flat_map(|o| &o.unused_imports)
+        .filter(everywhere)
+        .cloned()
+        .collect();
     let paths: BTreeSet<PathBuf> = edited
         .iter()
         .map(|&i| workspace.files[i].path.clone())
         .collect();
-    let (cuts, _) = cuts(&outcome.unused_imports, known, &paths);
+    let (cuts, _) = cuts(&warnings, known, &paths);
 
     // For each file that is cleaned: its index, and its text before and after.
     let mut cleaned: BTreeMap<PathBuf, (usize, String, String)> = BTreeMap::new();
@@ -176,7 +194,7 @@ pub fn clean(
                 .iter()
                 .try_for_each(|(path, (_, _, after))| write(path, after))
         };
-        let verified = workspace::run_after_edit(check, &manifests, &mut touch)?;
+        let verified = workspace::run_all_after_edit(checks, &manifests, &mut touch)?;
         if verified.success {
             break;
         }
@@ -199,7 +217,7 @@ pub fn clean(
     }
 
     let kept: BTreeSet<PathBuf> = cleaned.into_keys().collect();
-    Ok(self::cuts(&outcome.unused_imports, known, &kept).1)
+    Ok(self::cuts(&warnings, known, &kept).1)
 }
 
 #[cfg(test)]

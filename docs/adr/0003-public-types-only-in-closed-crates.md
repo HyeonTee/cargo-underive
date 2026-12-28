@@ -13,10 +13,11 @@ Many workspaces, on the other hand, are split into crates only for structure. Th
 
 Whether a derive on a public type is a candidate depends on whether its crate can have users outside the workspace.
 
-- In a closed crate (`publish = false` in its manifest), every derive in scope is a candidate, on public types too. The workspace is compiled as a whole, so uses from other member crates are seen.
+- In a closed crate (first of all one with `publish = false` in its manifest), every derive in scope is a candidate, on public types too. The workspace is compiled as a whole, so uses from other member crates are seen.
 - In any other crate, only derives on types that are not declared `pub` are candidates. `pub(crate)`, `pub(super)`, `pub(in ...)` and private types count as not public.
 - "Declared `pub`" is read from the type's own visibility keyword. Whether the type is actually reachable from the crate root is not computed: a `pub` type in a private module is treated as public.
-- Binary targets follow the same rule as their package. A package that is only a binary and is meant to be published with `cargo install` has no library users, but it is not treated specially in 0.1.
+- A package without a library target is closed as well, whatever its `publish` says. Other crates can only depend on a library, so a package of binaries, tests, examples and benchmarks has no users outside itself, even when it is published for `cargo install`. (Added in 0.2. In 0.1 such a package followed the `publish` rule alone.)
+- A package with a library and a binary follows the `publish` rule for all its files. Which file belongs to which target is not computed.
 
 ## Alternatives considered
 

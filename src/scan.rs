@@ -96,15 +96,58 @@ impl Helper {
     }
 }
 
+/// What a `#[cfg(...)]` asks for before the code under it is compiled. A compile says
+/// nothing about code that it left out, so this decides which compile has to see a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Condition {
+    /// No `#[cfg]`, or only `test`: every compile of all targets sees the code.
+    Always,
+    /// Only features, joined by `all` or `any`: a compile with all features sees the code.
+    Features,
+    /// Anything else, such as a platform or `not(...)`: no compile is known to see it.
+    Other,
+}
+
+impl Condition {
+    /// The condition of an item with these attributes.
+    fn of(attrs: &[Attribute]) -> Condition {
+        attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .map(|attr| {
+                attr.parse_args::<Meta>()
+                    .map_or(Condition::Other, |meta| Condition::of_predicate(&meta))
+            })
+            .max()
+            .unwrap_or(Condition::Always)
+    }
+
+    fn of_predicate(predicate: &Meta) -> Condition {
+        match predicate {
+            Meta::Path(path) if path.is_ident("test") => Condition::Always,
+            Meta::NameValue(pair) if pair.path.is_ident("feature") => Condition::Features,
+            Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => list
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .map_or(Condition::Other, |parts| {
+                    parts
+                        .iter()
+                        .map(Condition::of_predicate)
+                        .max()
+                        .unwrap_or(Condition::Always)
+                }),
+            _ => Condition::Other,
+        }
+    }
+}
+
 /// A struct, enum or union that has at least one derive attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDecl {
     pub name: String,
     /// Written with plain `pub`. `pub(crate)` and the like are not public (ADR-0003).
     pub public: bool,
-    /// The type, or something it is written inside, has a `#[cfg(...)]` other than
-    /// `#[cfg(test)]`. One compile says nothing about code that it may have left out.
-    pub conditional: bool,
+    /// The strongest condition on the type or on something it is written inside.
+    pub condition: Condition,
     pub derive_attrs: Vec<DeriveAttr>,
     /// On the type, its fields, its variants and their fields.
     pub helpers: Vec<HelperAttr>,
@@ -164,7 +207,7 @@ pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
     let mut collector = Collector {
         offsets: Offsets::new(source),
         types: Vec::new(),
-        conditions: usize::from(has_condition(&file.attrs)),
+        conditions: vec![Condition::of(&file.attrs)],
     };
     collector.visit_file(&file);
     Ok(collector.types)
@@ -173,16 +216,8 @@ pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
 struct Collector<'s> {
     offsets: Offsets<'s>,
     types: Vec<TypeDecl>,
-    /// How many of the items around the current one have a condition.
-    conditions: usize,
-}
-
-/// Whether one of the attributes is a `#[cfg(...)]` other than `#[cfg(test)]`.
-fn has_condition(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| match &attr.meta {
-        Meta::List(list) if list.path.is_ident("cfg") => list.tokens.to_string() != "test",
-        _ => false,
-    })
+    /// The conditions of the file and of the items around the current one.
+    conditions: Vec<Condition>,
 }
 
 impl Collector<'_> {
@@ -215,7 +250,12 @@ impl Collector<'_> {
         self.types.push(TypeDecl {
             name: name.to_string(),
             public: matches!(vis, Visibility::Public(_)),
-            conditional: self.conditions > 0,
+            condition: self
+                .conditions
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(Condition::Always),
             derive_attrs,
             helpers,
         });
@@ -285,24 +325,21 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             Item::Union(i) => &i.attrs,
             _ => &[],
         };
-        let conditional = has_condition(attrs);
-        self.conditions += usize::from(conditional);
+        self.conditions.push(Condition::of(attrs));
         visit::visit_item(self, item);
-        self.conditions -= usize::from(conditional);
+        self.conditions.pop();
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        let conditional = has_condition(&item.attrs);
-        self.conditions += usize::from(conditional);
+        self.conditions.push(Condition::of(&item.attrs));
         visit::visit_impl_item_fn(self, item);
-        self.conditions -= usize::from(conditional);
+        self.conditions.pop();
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-        let conditional = has_condition(&item.attrs);
-        self.conditions += usize::from(conditional);
+        self.conditions.push(Condition::of(&item.attrs));
         visit::visit_trait_item_fn(self, item);
-        self.conditions -= usize::from(conditional);
+        self.conditions.pop();
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -504,41 +541,53 @@ mod tests {
     }
 
     #[test]
-    fn a_cfg_other_than_test_makes_a_type_conditional() {
+    fn the_condition_of_a_type_is_the_strongest_around_it() {
+        use Condition::{Always, Features, Other};
         let types = scan(
             "#[derive(Clone)] struct Plain;
              #[cfg(test)] mod tests { #[derive(Clone)] struct InTests; }
              #[cfg(test)] #[derive(Clone)] struct ForTests;
              #[cfg(feature = \"x\")] #[derive(Clone)] struct Gated;
-             #[cfg(unix)] mod m { mod n { #[derive(Clone)] struct InGatedModule; } }
+             #[cfg(all(feature = \"x\", any(feature = \"y\", test)))] #[derive(Clone)] struct Both;
+             #[cfg(not(feature = \"x\"))] #[derive(Clone)] struct Without;
+             #[cfg(all(feature = \"x\", unix))] #[derive(Clone)] struct Mixed;
+             #[cfg(feature = \"x\")] mod m { #[cfg(windows)] mod n { #[derive(Clone)] struct Nested; } }
+             #[cfg(unix)] mod u { mod n { #[derive(Clone)] struct InGatedModule; } }
              #[cfg(not(test))] fn f() { #[derive(Clone)] struct InGatedFunction; }
-             impl X { #[cfg(windows)] fn g() { #[derive(Clone)] struct InGatedMethod; } }
+             impl X { #[cfg(feature = \"x\")] fn g() { #[derive(Clone)] struct InGatedMethod; } }
              #[derive(Clone)] struct After;",
         )
         .unwrap();
-        let conditional: Vec<_> = types
+        let conditions: Vec<_> = types
             .iter()
-            .map(|t| (t.name.as_str(), t.conditional))
+            .map(|t| (t.name.as_str(), t.condition))
             .collect();
         assert_eq!(
-            conditional,
+            conditions,
             [
-                ("Plain", false),
-                ("InTests", false),
-                ("ForTests", false),
-                ("Gated", true),
-                ("InGatedModule", true),
-                ("InGatedFunction", true),
-                ("InGatedMethod", true),
-                ("After", false),
+                ("Plain", Always),
+                ("InTests", Always),
+                ("ForTests", Always),
+                ("Gated", Features),
+                ("Both", Features),
+                ("Without", Other),
+                ("Mixed", Other),
+                ("Nested", Other),
+                ("InGatedModule", Other),
+                ("InGatedFunction", Other),
+                ("InGatedMethod", Features),
+                ("After", Always),
             ]
         );
     }
 
     #[test]
-    fn a_cfg_on_the_file_makes_every_type_conditional() {
+    fn a_cfg_on_the_file_is_a_condition_on_every_type() {
         let types = scan("#![cfg(feature = \"x\")]\n#[derive(Clone)] struct A;").unwrap();
-        assert!(types[0].conditional);
+        assert_eq!(types[0].condition, Condition::Features);
+        let types =
+            scan("#![cfg(windows)]\n#[cfg(feature = \"x\")] #[derive(Clone)] struct A;").unwrap();
+        assert_eq!(types[0].condition, Condition::Other);
     }
 
     #[test]

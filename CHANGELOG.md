@@ -5,6 +5,9 @@ Notable changes to cargo-underive. It follows [Semantic Versioning](https://semv
 ## Unreleased
 
 - `--fix` removes the imports that the removed derives leave unused. Imports that were unused before are not touched.
+- A workspace with features is also compiled with all features. A derive that is only used behind a feature is no longer reported, and types behind a feature are examined. `--features` and `--no-default-features` add more check configurations.
+- In a package without a library target, public types are examined too, since no other crate can depend on it.
+- `--json` prints the result as JSON.
 - A workspace where warnings are errors (`#![deny(warnings)]`, `-D warnings`) is searched like any other. Before, a derive whose removal left an unused import was kept there as if it were used.
 
 ## 0.1.0 (2026-12-28)

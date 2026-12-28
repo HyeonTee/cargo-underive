@@ -49,6 +49,49 @@ pub fn summary(unused: usize, candidates: usize, fixed: bool) -> String {
     }
 }
 
+/// Everything a run found, for the JSON output.
+pub struct Result<'a> {
+    pub workspace_root: &'a Path,
+    /// The names of the check configurations that were compiled.
+    pub configurations: &'a [String],
+    pub candidates: usize,
+    pub rounds: usize,
+    pub fixed: bool,
+    pub imports_removed: usize,
+    pub unused: Vec<&'a Candidate>,
+}
+
+/// The result as one JSON object. The files are relative to the workspace root, with `/`
+/// on every platform.
+pub fn json(result: &Result) -> String {
+    let unused: Vec<serde_json::Value> = result
+        .unused
+        .iter()
+        .map(|candidate| {
+            let path = candidate
+                .file
+                .strip_prefix(result.workspace_root)
+                .unwrap_or(&candidate.file);
+            serde_json::json!({
+                "file": path.to_string_lossy().replace('\\', "/"),
+                "line": candidate.line,
+                "type": candidate.type_name,
+                "trait": candidate.tr.name(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "workspace_root": result.workspace_root.to_string_lossy(),
+        "configurations": result.configurations,
+        "candidates": result.candidates,
+        "rounds": result.rounds,
+        "fixed": result.fixed,
+        "imports_removed": result.imports_removed,
+        "unused": unused,
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +153,41 @@ crates/a/src/lib.rs:8  주문      Clone
     #[test]
     fn nothing_unused_is_an_empty_list() {
         assert_eq!(list(&[], Path::new("/w")), "");
+    }
+
+    #[test]
+    fn the_json_names_every_unused_derive() {
+        let all = [
+            candidate("/w/src/model.rs", 12, "Order", Trait::Hash),
+            candidate("/w/src/model.rs", 12, "Order", Trait::PartialOrd),
+        ];
+        let configurations = ["default features".to_owned(), "all features".to_owned()];
+        let result = Result {
+            workspace_root: Path::new("/w"),
+            configurations: &configurations,
+            candidates: 7,
+            rounds: 3,
+            fixed: false,
+            imports_removed: 0,
+            unused: all.iter().collect(),
+        };
+        let value: serde_json::Value = serde_json::from_str(&json(&result)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "workspace_root": "/w",
+                "configurations": ["default features", "all features"],
+                "candidates": 7,
+                "rounds": 3,
+                "fixed": false,
+                "imports_removed": 0,
+                "unused": [
+                    {"file": "src/model.rs", "line": 12, "type": "Order", "trait": "Hash"},
+                    {"file": "src/model.rs", "line": 12, "type": "Order", "trait": "PartialOrd"},
+                ],
+            })
+        );
+        assert!(!json(&result).contains('\n'));
     }
 
     #[test]

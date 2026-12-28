@@ -123,11 +123,47 @@ impl std::fmt::Display for CheckError {
 
 impl std::error::Error for CheckError {}
 
-/// How to compile a workspace.
+/// The features a compile turns on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Features {
+    /// The default features of each crate.
+    Default,
+    /// `--all-features`.
+    All,
+    /// `--no-default-features`.
+    NoDefault,
+    /// `--features` with this list, on top of the default features.
+    List(String),
+}
+
+impl Features {
+    fn args(&self) -> Vec<&str> {
+        match self {
+            Features::Default => vec![],
+            Features::All => vec!["--all-features"],
+            Features::NoDefault => vec!["--no-default-features"],
+            Features::List(list) => vec!["--features", list],
+        }
+    }
+
+    /// For messages: `default features`, `all features`, `no default features` or
+    /// `features a,b`.
+    pub fn name(&self) -> String {
+        match self {
+            Features::Default => "default features".to_owned(),
+            Features::All => "all features".to_owned(),
+            Features::NoDefault => "no default features".to_owned(),
+            Features::List(list) => format!("features {list}"),
+        }
+    }
+}
+
+/// How to compile a workspace: one check configuration.
 #[derive(Debug, Clone)]
 pub struct Check {
     /// The directory of the workspace's `Cargo.toml`.
     pub root: PathBuf,
+    pub features: Features,
     /// Where cargo puts its output. `None` is the workspace's own target directory.
     pub target_dir: Option<PathBuf>,
     /// The cargo-underive binary, to run as the compiler wrapper of the workspace's crates
@@ -142,6 +178,7 @@ impl Check {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Check {
             root: root.into(),
+            features: Features::Default,
             target_dir: None,
             lint_cap: None,
         }
@@ -156,6 +193,7 @@ impl Check {
             .current_dir(&self.root)
             .args(["check", "--workspace", "--all-targets", "--keep-going"])
             .arg("--message-format=json")
+            .args(self.features.args())
             .stdin(Stdio::null());
         if let Some(dir) = &self.target_dir {
             command.arg("--target-dir").arg(dir);

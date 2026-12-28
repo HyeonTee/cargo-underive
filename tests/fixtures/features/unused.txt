@@ -1,0 +1,5 @@
+src/lib.rs Plain Debug
+src/lib.rs Extra Clone
+src/gated.rs Inner Clone
+src/gated.rs Inner Hash
+src/gated.rs Inner Eq

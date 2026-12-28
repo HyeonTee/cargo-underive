@@ -36,6 +36,9 @@ cargo underive                  report the unused derives
 cargo underive --fix            remove them from the source files
 cargo underive --allow-dirty    run with uncommitted changes, or outside git
 cargo underive --manifest-path <PATH>
+cargo underive --features <LIST>        also compile with these features
+cargo underive --no-default-features    also compile without the default features
+cargo underive --json           print the result as JSON
 cargo underive --quiet          print only the result
 ```
 
@@ -51,17 +54,40 @@ The source files are edited in place while it runs. Without `--fix` they are put
 
 - The standard derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) and serde's `Serialize` and `Deserialize`. Other derives are never touched.
 - `#[serde(...)]` and `#[default]` are removed together with the last derive they belong to.
-- In a crate that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false`, public types too.
+- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false`, and in a package without a library, public types too.
 
-It leaves alone what one compile cannot answer for:
+A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 
-- code under a `#[cfg(...)]` other than `#[cfg(test)]`, and files that are not part of any target;
+It leaves alone what those compiles cannot answer for:
+
+- code under a `#[cfg(...)]` that asks for more than `test` and features, such as `#[cfg(windows)]` or `#[cfg(not(feature = "std"))]`, and files that are not part of any target;
+- a use under such a condition when it does not hold in any of the compiles. Code for another platform is not compiled, so a derive that only that code uses is reported;
 - derives inside macros and behind `cfg_attr`;
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
 
 `--fix` also removes the imports that the removed derives leave unused, such as `use serde::Serialize;`. An import that was unused before is not touched.
 
 Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do not get in the way: while it compiles, the lints of the workspace's crates are capped at warnings.
+
+## JSON
+
+`--json` prints one object on standard output and nothing else there. The exit code is the same as without it.
+
+```json
+{
+  "workspace_root": "/path/to/workspace",
+  "configurations": ["default features", "all features"],
+  "candidates": 214,
+  "rounds": 4,
+  "fixed": false,
+  "imports_removed": 0,
+  "unused": [
+    { "file": "src/model.rs", "line": 12, "type": "Order", "trait": "Hash" }
+  ]
+}
+```
+
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md).
 

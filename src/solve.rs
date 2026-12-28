@@ -474,14 +474,15 @@ mod tests {
         let copy = testutil::copy_of(name, &format!("solve-{name}"));
         let workspace = Workspace::load(&copy).unwrap();
         assert!(workspace.skipped.is_empty());
-        let check = Check::new(&workspace.root);
-        let baseline = check.run().unwrap();
-        assert!(baseline.success, "{name} compiles as it is");
-        let candidates = workspace.candidates(&baseline.compiled);
+        let request = crate::configure::Request::default();
+        let baseline =
+            crate::configure::baseline(&workspace, &Check::new(&workspace.root), &request).unwrap();
+        assert!(baseline.left_out.is_empty());
+        let candidates = workspace.candidates(&baseline.seen);
 
         let mut rounds = Vec::new();
         let found = {
-            let mut tree = Tree::new(&workspace, check);
+            let mut tree = Tree::new(&workspace, baseline.checks.clone());
             search(&candidates, &mut tree, &mut |r| rounds.push(r.clone())).unwrap()
         };
 
@@ -520,14 +521,15 @@ mod tests {
         for (path, why) in &workspace.skipped {
             println!("skipped {}: {why}", path.display());
         }
-        let check = Check::new(&workspace.root);
         let started = std::time::Instant::now();
-        let baseline = check.run().unwrap();
-        assert!(baseline.success);
+        let request = crate::configure::Request::default();
+        let baseline =
+            crate::configure::baseline(&workspace, &Check::new(&workspace.root), &request).unwrap();
+        println!("left out: {:?}", baseline.left_out);
         println!("baseline {:.1}s", started.elapsed().as_secs_f32());
-        let candidates = workspace.candidates(&baseline.compiled);
+        let candidates = workspace.candidates(&baseline.seen);
         println!("{} candidates", candidates.len());
-        let mut tree = Tree::new(&workspace, check);
+        let mut tree = Tree::new(&workspace, baseline.checks.clone());
         let mut last = std::time::Instant::now();
         let found = search(&candidates, &mut tree, &mut |r| {
             println!("{r:?} {:.1}s", last.elapsed().as_secs_f32());
@@ -569,6 +571,7 @@ mod tests {
         fixture_targets: "targets",
         fixture_third_party: "third-party",
         fixture_visibility: "visibility",
+        fixture_features: "features",
         fixture_workspace: "workspace",
     }
 
@@ -576,6 +579,6 @@ mod tests {
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 14);
+        assert_eq!(testutil::fixtures().len(), 15);
     }
 }

@@ -180,16 +180,26 @@ def restore_files(files):
 
 
 def check(root):
+    """Compile in each check configuration: the default features, and all features when the
+    workspace has any. The first that fails ends it."""
     t0 = time.time()
-    p = subprocess.run(['cargo', 'check', '--workspace', '--all-targets', '--message-format=json'],
-                       cwd=root, capture_output=True, text=True, env=ENV)
+    configurations = [[]]
+    for d, dirs, fs in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in ('target', 'fixed', '.git')]
+        if 'Cargo.toml' in fs and re.search(r'^\[features\]', open(os.path.join(d, 'Cargo.toml')).read(), re.M):
+            configurations = [[], ['--all-features']]
     errs = []
-    for line in p.stdout.split('\n'):
-        if not line.startswith('{'): continue
-        m = json.loads(line)
-        if m.get('reason') == 'compiler-message' and m['message']['level'] == 'error':
-            errs.append((m['target']['name'], m['message']))
-    return p.returncode == 0, errs, time.time() - t0
+    for extra in configurations:
+        p = subprocess.run(['cargo', 'check', '--workspace', '--all-targets', '--message-format=json'] + extra,
+                           cwd=root, capture_output=True, text=True, env=ENV)
+        for line in p.stdout.split('\n'):
+            if not line.startswith('{'): continue
+            m = json.loads(line)
+            if m.get('reason') == 'compiler-message' and m['message']['level'] == 'error':
+                errs.append((m['target']['name'], m['message']))
+        if p.returncode != 0:
+            return False, errs, time.time() - t0
+    return True, errs, time.time() - t0
 
 
 # --- attribution (ADR-0002) -------------------------------------------------------------

@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::check::{Check, CheckError, Outcome};
 use crate::edit::{self, DeriveRef};
-use crate::scan::{self, Trait, TypeDecl};
+use crate::scan::{self, Condition, Trait, TypeDecl};
 
 /// The path with links resolved, as `std::fs::canonicalize` gives it, but on Windows without
 /// the `\\?\` prefix where the path does not need it. cargo and the compiler print paths
@@ -52,7 +52,8 @@ pub struct SourceFile {
     pub path: PathBuf,
     pub source: String,
     pub types: Vec<TypeDecl>,
-    /// The file belongs to a crate with `publish = false` (ADR-0003).
+    /// The file belongs to a closed crate (ADR-0003): one with `publish = false`, or a
+    /// package without a library target.
     pub closed: bool,
     /// The `Cargo.toml` of the package the file belongs to, with links resolved.
     pub manifest: PathBuf,
@@ -62,6 +63,8 @@ pub struct SourceFile {
 pub struct Workspace {
     /// The directory of the workspace's `Cargo.toml`, with links resolved.
     pub root: PathBuf,
+    /// A member declares features, so there is more than one way to compile the workspace.
+    pub has_features: bool,
     pub files: Vec<SourceFile>,
     /// The `.rs` files that could not be read or parsed, each with the reason. Their
     /// derives are not looked at.
@@ -97,6 +100,33 @@ struct Package {
     manifest_path: PathBuf,
     /// `null` when the crate can be published anywhere, `[]` for `publish = false`.
     publish: Option<Vec<String>>,
+    #[serde(default)]
+    targets: Vec<Target>,
+    #[serde(default)]
+    features: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    /// `lib`, `bin`, `test`, `example`, `proc-macro` and so on.
+    kind: Vec<String>,
+}
+
+impl Package {
+    /// Nothing outside the workspace can use the types of this package (ADR-0003).
+    fn closed(&self) -> bool {
+        let unpublished = self.publish.as_ref().is_some_and(|to| to.is_empty());
+        // Other crates can only depend on a library. The kinds that are not one:
+        let no_library = |target: &Target| {
+            target.kind.iter().all(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "bin" | "test" | "example" | "bench" | "custom-build"
+                )
+            })
+        };
+        unpublished || (!self.targets.is_empty() && self.targets.iter().all(no_library))
+    }
 }
 
 impl Workspace {
@@ -120,7 +150,7 @@ impl Workspace {
             |path: &Path| resolved(path).map_err(|e| WorkspaceError::Io(path.to_path_buf(), e));
         let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
         for package in &metadata.packages {
-            let closed = package.publish.as_ref().is_some_and(|to| to.is_empty());
+            let closed = package.closed();
             let package_dir = package.manifest_path.parent().unwrap_or(Path::new("."));
             let mut paths = Vec::new();
             rust_files(&resolve(package_dir)?, true, &mut paths)?;
@@ -154,6 +184,7 @@ impl Workspace {
         }
         Ok(Workspace {
             root: resolve(&metadata.workspace_root)?,
+            has_features: metadata.packages.iter().any(|p| !p.features.is_empty()),
             files,
             skipped,
         })
@@ -161,17 +192,21 @@ impl Workspace {
 
     /// The candidates, in the order of the files and of the source.
     ///
-    /// `compiled` is the set of files the unchanged workspace was built from
-    /// ([`Outcome::compiled`]). A derive is a candidate when its trait is handled, the
-    /// compile is known to have seen it, and nothing outside the workspace can use it.
-    pub fn candidates(&self, compiled: &BTreeSet<PathBuf>) -> Vec<Candidate> {
+    /// A derive is a candidate when its trait is handled, the compiles of the unchanged
+    /// workspace are known to have seen it, and nothing outside the workspace can use it.
+    pub fn candidates(&self, seen: &Seen) -> Vec<Candidate> {
         let mut candidates = Vec::new();
         for (file_index, file) in self.files.iter().enumerate() {
-            if !compiled.contains(&file.path) {
+            if !seen.compiled.contains(&file.path) {
                 continue;
             }
             for (ty, decl) in file.types.iter().enumerate() {
-                if decl.conditional || (decl.public && !file.closed) {
+                let was_seen = match decl.condition {
+                    Condition::Always => true,
+                    Condition::Features => seen.all_features,
+                    Condition::Other => false,
+                };
+                if !was_seen || (decl.public && !file.closed) {
                     continue;
                 }
                 for (attr, derive_attr) in decl.derive_attrs.iter().enumerate() {
@@ -194,6 +229,17 @@ impl Workspace {
         }
         candidates
     }
+}
+
+/// What the compiles of the unchanged workspace are known to have looked at.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// The files that went into a target in at least one check configuration
+    /// ([`Outcome::compiled`]).
+    pub compiled: BTreeSet<PathBuf>,
+    /// One of the check configurations had every feature on, so it compiled the code
+    /// whose only condition is a feature.
+    pub all_features: bool,
 }
 
 /// Collects the `.rs` files under `dir`. A directory with its own `Cargo.toml` is another
@@ -283,21 +329,44 @@ pub fn run_after_edit(
     }
 }
 
+/// [`run_after_edit`] in each check configuration. The result is the first compile that
+/// fails, or the last one when all succeed.
+///
+/// The first configuration that fails ends it: its errors are enough to go on, and the next
+/// round compiles every configuration again anyway.
+pub fn run_all_after_edit(
+    checks: &[Check],
+    manifests: &BTreeSet<&PathBuf>,
+    touch: &mut dyn FnMut() -> Result<(), BuildError>,
+) -> Result<Outcome, BuildError> {
+    let mut last = None;
+    for check in checks {
+        let outcome = run_after_edit(check, manifests, touch)?;
+        if !outcome.success {
+            return Ok(outcome);
+        }
+        last = Some(outcome);
+    }
+    Ok(last.expect("there is a check configuration"))
+}
+
 /// The workspace's files on disk (ADR-0004). It writes them with derives removed, compiles,
 /// and writes the original content back when it is dropped.
 pub struct Tree<'w> {
     workspace: &'w Workspace,
-    check: Check,
+    /// The check configurations. The workspace compiles when it does in each of them.
+    checks: Vec<Check>,
     /// For each file, what is on disk now when that is not the original content.
     edited: Vec<Option<String>>,
     restore_on_drop: bool,
 }
 
 impl<'w> Tree<'w> {
-    pub fn new(workspace: &'w Workspace, check: Check) -> Self {
+    pub fn new(workspace: &'w Workspace, checks: Vec<Check>) -> Self {
+        assert!(!checks.is_empty(), "a tree needs a check configuration");
         Tree {
             workspace,
-            check,
+            checks,
             edited: workspace.files.iter().map(|_| None).collect(),
             restore_on_drop: true,
         }
@@ -359,7 +428,7 @@ impl Build for Tree<'_> {
             .iter()
             .map(|&index| &self.workspace.files[index].manifest)
             .collect();
-        run_after_edit(&self.check, &manifests, &mut || self.touch(&written))
+        run_all_after_edit(&self.checks, &manifests, &mut || self.touch(&written))
     }
 }
 
@@ -383,8 +452,11 @@ mod tests {
             .collect()
     }
 
-    fn all_files(workspace: &Workspace) -> BTreeSet<PathBuf> {
-        workspace.files.iter().map(|f| f.path.clone()).collect()
+    fn all_files(workspace: &Workspace) -> Seen {
+        Seen {
+            compiled: workspace.files.iter().map(|f| f.path.clone()).collect(),
+            all_features: false,
+        }
     }
 
     #[test]
@@ -440,7 +512,10 @@ mod tests {
         // not part of any target, which is what keeps it out of the candidates.
         let workspace = Workspace::load(&testutil::fixture("formatting")).unwrap();
         let lib = workspace.root.join("src/lib.rs");
-        let candidates = workspace.candidates(&BTreeSet::from([lib.clone()]));
+        let candidates = workspace.candidates(&Seen {
+            compiled: BTreeSet::from([lib.clone()]),
+            all_features: false,
+        });
         assert!(!candidates.is_empty());
         assert!(candidates.iter().all(|c| c.file == lib));
     }
@@ -448,7 +523,7 @@ mod tests {
     #[test]
     fn a_file_that_was_not_compiled_has_no_candidates() {
         let workspace = Workspace::load(&testutil::fixture("basic")).unwrap();
-        assert!(workspace.candidates(&BTreeSet::new()).is_empty());
+        assert!(workspace.candidates(&Seen::default()).is_empty());
         assert!(!workspace.candidates(&all_files(&workspace)).is_empty());
     }
 
@@ -465,6 +540,53 @@ mod tests {
         let candidates = workspace.candidates(&all_files(&workspace));
         assert_eq!(names(&candidates), ["Plain Clone"]);
         assert_eq!(candidates[0].line, 1);
+    }
+
+    #[test]
+    fn a_type_behind_a_feature_is_a_candidate_once_all_features_were_compiled() {
+        let copy = testutil::copy_of("basic", "workspace-features");
+        std::fs::write(
+            copy.join("src/lib.rs"),
+            "#[cfg(feature = \"x\")] #[derive(Clone)] pub struct Gated;\n\
+             #[cfg(windows)] #[derive(Clone)] pub struct Platform;\n",
+        )
+        .unwrap();
+        let workspace = Workspace::load(&copy).unwrap();
+        let mut seen = all_files(&workspace);
+        assert!(workspace.candidates(&seen).is_empty());
+        seen.all_features = true;
+        assert_eq!(names(&workspace.candidates(&seen)), ["Gated Clone"]);
+    }
+
+    #[test]
+    fn a_package_without_a_library_is_closed() {
+        // `visibility` can be published, so its public types are not candidates.
+        let copy = testutil::copy_of("visibility", "workspace-binary");
+        let library = Workspace::load(&copy).unwrap();
+        assert!(!library.files[0].closed);
+        assert!(!library.has_features);
+
+        let source = std::fs::read_to_string(copy.join("src/lib.rs")).unwrap();
+        std::fs::remove_file(copy.join("src/lib.rs")).unwrap();
+        std::fs::write(
+            copy.join("src/main.rs"),
+            format!("{source}\nfn main() {{}}\n"),
+        )
+        .unwrap();
+        let binary = Workspace::load(&copy).unwrap();
+        assert!(binary.files[0].closed);
+        let before = library.candidates(&all_files(&library)).len();
+        let after = binary.candidates(&all_files(&binary)).len();
+        assert!(after > before, "{after} candidates, {before} before");
+    }
+
+    #[test]
+    fn a_workspace_knows_that_it_has_features() {
+        assert!(
+            Workspace::load(&testutil::fixture("features"))
+                .unwrap()
+                .has_features
+        );
     }
 
     #[test]
@@ -497,7 +619,7 @@ mod tests {
             .map(|c| c.id)
             .collect();
         {
-            let mut tree = Tree::new(&workspace, Check::new(&copy));
+            let mut tree = Tree::new(&workspace, vec![Check::new(&copy)]);
             tree.write(&all).unwrap();
             let edited = std::fs::read_to_string(&file.path).unwrap();
             assert_ne!(edited, file.source);
@@ -505,7 +627,9 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&file.path).unwrap(), file.source);
 
-        Tree::new(&workspace, Check::new(&copy)).keep(&all).unwrap();
+        Tree::new(&workspace, vec![Check::new(&copy)])
+            .keep(&all)
+            .unwrap();
         assert!(
             !std::fs::read_to_string(&file.path)
                 .unwrap()

@@ -231,6 +231,96 @@ mod tests {
 }
 
 #[test]
+fn a_workspace_with_features_is_compiled_with_all_of_them() {
+    let copy = Copy::of("features", "features");
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("compiling with default features, and with all features\n"),
+        "{}",
+        run.stderr
+    );
+    // `Plain: Clone` is only used behind the feature, so it is not in the list.
+    assert_eq!(
+        run.stdout,
+        "\
+src/gated.rs:3  Inner  Clone, Hash, Eq
+src/lib.rs:9    Plain  Debug
+src/lib.rs:19   Extra  Clone
+
+5 of 9 derives can be removed
+"
+    );
+}
+
+#[test]
+fn a_requested_configuration_must_compile() {
+    let copy = Copy::of("features", "features-missing");
+    let run = copy.underive(&["--allow-dirty", "--features", "nothing-by-this-name"]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr
+            .contains("does not compile as it is with features nothing-by-this-name"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn json_is_the_only_thing_on_standard_output() {
+    let copy = Copy::of("features", "json");
+    let before = copy.read("src/lib.rs");
+    let run = copy.underive(&["--allow-dirty", "--json"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", run.stdout);
+    let json = lines[0];
+    assert!(
+        json.starts_with(
+            r#"{"candidates":9,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"rounds":"#
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#"{"file":"src/gated.rs","line":3,"trait":"Clone","type":"Inner"}"#),
+        "{json}"
+    );
+    assert_eq!(json.matches(r#""file":"#).count(), 5, "{json}");
+    assert_eq!(copy.read("src/lib.rs"), before);
+
+    // With nothing to check, it is still JSON.
+    std::fs::write(copy.path().join("src/lib.rs"), "pub fn nothing() {}\n").unwrap();
+    let empty = copy.underive(&["--allow-dirty", "--json", "--quiet"]);
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert!(
+        empty.stdout.contains(r#""candidates":0"#) && empty.stdout.contains(r#""unused":[]"#),
+        "{}",
+        empty.stdout
+    );
+}
+
+#[test]
+fn public_types_of_a_package_without_a_library_are_examined() {
+    // `visibility` can be published. As a library, its `pub` types are left alone.
+    let copy = Copy::of("visibility", "binary");
+    let library = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(library.code, 1, "{}", library.stderr);
+    assert!(!library.stdout.contains("Public"), "{}", library.stdout);
+
+    let source = copy.read("src/lib.rs");
+    std::fs::remove_file(copy.path().join("src/lib.rs")).unwrap();
+    std::fs::write(
+        copy.path().join("src/main.rs"),
+        format!("{source}\nfn main() {{}}\n"),
+    )
+    .unwrap();
+    let binary = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(binary.code, 1, "{}", binary.stderr);
+    assert!(binary.stdout.contains("Public"), "{}", binary.stdout);
+}
+
+#[test]
 fn a_tree_outside_git_is_refused() {
     let copy = Copy::of("basic", "no-git");
     let before = copy.read("src/lib.rs");
