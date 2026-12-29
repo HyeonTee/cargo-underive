@@ -75,6 +75,15 @@ It leaves alone what those compiles cannot answer for:
 
 Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do not get in the way: while it compiles, the lints of the workspace's crates are capped at warnings.
 
+A derive is also used when the workspace compiles without it only with a warning it does not have now, so that `--fix` does not leave new warnings behind. Those derives are listed after the result, with the warning:
+
+```text
+1 derive is kept because the compiler warns without it:
+src/table.rs:5  Table  PartialEq  field `loaded` is never read
+```
+
+Here nothing compares two tables, and the derived `PartialEq` is the only code that reads `loaded`. The derive goes once the field does. Only the compiler's own lints are looked at, as the workspace has set them; clippy is not run.
+
 ## JSON
 
 `--json` prints one object on standard output and nothing else there. The exit code is the same as without it.
@@ -89,11 +98,14 @@ Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do no
   "imports_removed": 0,
   "unused": [
     { "file": "src/model.rs", "line": 12, "type": "Order", "trait": "Hash" }
+  ],
+  "kept_for_warnings": [
+    { "file": "src/table.rs", "line": 5, "type": "Table", "trait": "PartialEq", "warning": "field `loaded` is never read" }
   ]
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `kept_for_warnings` has the derives that stay because the compiler warns without them.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

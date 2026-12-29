@@ -22,6 +22,7 @@ CAND = STD | SERDE
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The lints are capped as the real tool caps them (ADR-0005), so that a fixture with
 # `#![deny(warnings)]` compiles once a derive is gone and its import is left unused.
+KNOWN_WARNINGS = {}
 ENV = dict(os.environ, CARGO_TARGET_DIR=os.path.join(REPO, 'target', 'proto'), RUSTFLAGS='--cap-lints warn')
 
 
@@ -216,6 +217,21 @@ def check(root):
                 errs.append((m['target']['name'], m['message']))
         if p.returncode != 0:
             return False, errs, time.time() - t0
+        # ADR-0008: a compile with a warning the unchanged workspace does not have fails.
+        # The first compile of a workspace is of the unchanged one.
+        seen = set(); warnings = collections.Counter(); by_key = {}
+        for line in p.stdout.split('\n'):
+            if not line.startswith('{') or line in seen: continue
+            seen.add(line); m = json.loads(line)
+            if m.get('reason') != 'compiler-message': continue
+            d = m['message']; code = (d.get('code') or {}).get('code')
+            if d['level'] != 'warning' or not code or code == 'unused_imports': continue
+            where = [sp['file_name'] for sp in d['spans'] if sp['is_primary']]
+            k = (where[0] if where else '', code, d['message']); warnings[k] += 1; by_key[k] = (m['target']['name'], d)
+        known = KNOWN_WARNINGS.setdefault((root, tuple(extra)), warnings)
+        new = warnings - known
+        if new:
+            return False, [by_key[k] for k in new], time.time() - t0
     # ADR-0007: `cargo check` does not compile doc tests. The oracle runs them, which the
     # real tool avoids; a doc test that does not compile says so in its output.
     if any('```' in open(os.path.join(d, f)).read()

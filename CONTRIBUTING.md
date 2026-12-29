@@ -54,7 +54,7 @@ The oracle prints `search misses:` lines for some fixtures. Those are about the 
 1. Make `tests/fixtures/<name>/` with a `Cargo.toml` that has its own empty `[workspace]` table, and the sources.
 2. Write `unused.txt` by hand: one line per unused derive, as `path Type Trait`.
 3. If it tests editing, add `fixed/` with the files as they must be after `--fix`.
-4. Run the oracle on it. It removes the listed derives and expects a compile, then removes every other candidate on its own and expects a failure. A compile there is `cargo check`, and the doc tests when the fixture has any.
+4. Run the oracle on it. It removes the listed derives and expects a compile, then removes every other candidate on its own and expects a failure. A compile there is `cargo check` without a warning that the fixture does not have as it is, and the doc tests when the fixture has any.
 5. Add it to the `fixtures!` list in `src/solve.rs` and raise the count in the test next to it, and add a row to `tests/fixtures/README.md`.
 
 If the candidate rules changed, the prototype has to learn the new rule too (`candidates` and `closed_crate` in `tools/underive_proto.py`), or the oracle will disagree.

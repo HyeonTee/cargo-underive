@@ -77,6 +77,7 @@ pub fn check(name: &str) -> crate::check::Check {
         ),
         lint_cap: None,
         sources: None,
+        known_warnings: None,
     }
 }
 

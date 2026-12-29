@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome};
+use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome, Source};
 use crate::edit::{self, DeriveRef};
 use crate::scan::{self, Condition, Trait, TypeDecl};
 
@@ -529,7 +529,24 @@ impl Build for Tree<'_> {
             .iter()
             .map(|&index| (&files[index].path, &files[index].manifest))
             .collect();
-        let mut outcome = run_all_after_edit(&self.checks, &edited, &mut || self.touch(&written))?;
+        // As `run_all_after_edit`, and a configuration also fails when it compiles with a
+        // warning that the unchanged workspace does not have (ADR-0008).
+        let mut last = None;
+        for check in &self.checks {
+            let mut outcome = run_after_edit(check, &edited, &mut || self.touch(&written))?;
+            if !outcome.success {
+                return Ok(outcome);
+            }
+            let new = check.new_warnings(&outcome);
+            if !new.is_empty() {
+                outcome.success = false;
+                outcome.errors = new;
+                outcome.errors_from = Source::NewWarnings;
+                return Ok(outcome);
+            }
+            last = Some(outcome);
+        }
+        let mut outcome = last.expect("there is a check configuration");
         let in_reach = match &mut self.doc_tests {
             Some(doc_tests) => {
                 doc_tests.written.extend(&written);
@@ -545,7 +562,7 @@ impl Build for Tree<'_> {
         {
             outcome.success = false;
             outcome.errors = errors;
-            outcome.in_doc_tests = true;
+            outcome.errors_from = Source::DocTests;
         }
         Ok(outcome)
     }

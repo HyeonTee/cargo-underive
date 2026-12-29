@@ -84,6 +84,7 @@ pub fn baseline(
         let failure = match check.run() {
             Ok(outcome) if outcome.success => {
                 check.sources = Some(outcome.compiled.clone());
+                check.known_warnings = Some(crate::check::count_warnings(&outcome.warnings));
                 baseline.seen.compiled.extend(outcome.compiled);
                 baseline.seen.in_libraries.extend(outcome.in_libraries);
                 baseline.seen.all_features |= check.features == Features::All;

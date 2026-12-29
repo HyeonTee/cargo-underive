@@ -25,12 +25,19 @@ _Avoid_: internal crate, private crate
 ## Verdicts
 
 **Used derive**:
-A candidate without which the workspace does not compile.
+A candidate without which the workspace does not compile, or compiles only with a warning that it does not have now.
 _Avoid_: needed, required
 
 **Unused derive**:
-A candidate that can be removed, together with every other unused derive, and the workspace still compiles in every check configuration.
+A candidate that can be removed, together with every other unused derive, and the workspace still compiles in every check configuration, with no warning that it does not have now.
 _Avoid_: dead derive, redundant derive
+
+**New warning**:
+A warning of a compile that the unchanged workspace does not have: there are more of its file, lint and message than before. Unused imports are not counted.
+
+**Kept for a warning**:
+Said of a used derive that the workspace compiles without, with a new warning. It is listed with the warning, apart from the unused derives.
+_Avoid_: suppressed, ignored
 
 ## The search
 

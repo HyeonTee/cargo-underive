@@ -147,7 +147,84 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
         }
     }
 
-    with_definitions(diagnostic, found)
+    let mut needs = with_definitions(diagnostic, found);
+    if diagnostic.level == "warning" {
+        needs.extend(of_warning(diagnostic));
+    }
+    needs
+}
+
+/// The needs of a warning that is about a type, and not about a use of it (ADR-0008).
+/// Such a warning shows the type by where it is:
+///
+/// ```text
+/// field `name` is never read                  on `Row`, labelled "field in this struct"
+/// struct `Draft` is never constructed
+/// type does not implement `Debug`; consider   on `pub struct Shown {`
+/// ```
+///
+/// The trait is the one the warning names. A warning about dead code names none: a derive
+/// that read the field or built the type is gone. That can be any but `Clone` and `Debug`,
+/// which the compiler does not count as a use, and `Copy` and `Eq`, which have no code.
+fn of_warning(diagnostic: &Diagnostic) -> Vec<Need> {
+    let dead_code = diagnostic.code() == Some("dead_code");
+    let mut types: BTreeSet<(String, Option<PathBuf>)> = BTreeSet::new();
+    for span in &diagnostic.spans {
+        let file = Some(span.file_name.clone());
+        let label = span.label.as_deref().unwrap_or("");
+        let on_the_name = ["in this struct", "in this enum", "in this union"]
+            .iter()
+            .any(|end| label.ends_with(end));
+        for text in &span.text {
+            let mut words = identifiers(text.highlighted());
+            while let Some(word) = words.next() {
+                if on_the_name {
+                    types.insert((word.to_owned(), file.clone()));
+                } else if matches!(word, "struct" | "enum" | "union")
+                    && let Some(name) = words.next()
+                {
+                    types.insert((name.to_owned(), file.clone()));
+                }
+            }
+        }
+        if dead_code && span.is_primary {
+            for kind in ["struct `", "enum `", "union `"] {
+                for c in captures(&diagnostic.message, &[kind, "`"]) {
+                    types.insert((c[0].to_owned(), file.clone()));
+                }
+            }
+        }
+    }
+    let named: BTreeSet<Trait> = identifiers(&diagnostic.message)
+        .filter_map(Trait::from_name)
+        .collect();
+    let traits: Vec<Trait> = if dead_code {
+        // `Ord` is left out with them: it would bring `Eq` back with it, and `PartialOrd`
+        // answers for the fields it reads.
+        vec![
+            Trait::PartialEq,
+            Trait::PartialOrd,
+            Trait::Hash,
+            Trait::Default,
+            Trait::Serialize,
+            Trait::Deserialize,
+        ]
+    } else if named.is_empty() {
+        Trait::ALL.to_vec()
+    } else {
+        named.into_iter().collect()
+    };
+    let mut needs = Vec::new();
+    for (type_name, defined_in) in types {
+        for &tr in &traits {
+            needs.push(Need {
+                type_name: type_name.clone(),
+                tr,
+                defined_in: defined_in.clone(),
+            });
+        }
+    }
+    needs
 }
 
 /// Every pairing of a quoted name with a handled trait that the error mentions. The search
@@ -497,6 +574,82 @@ mod tests {
         );
         // Arithmetic is not about a derive.
         assert!(read("binary operation `+` cannot be applied to type `Pt`").is_empty());
+    }
+
+    fn warning(lint: &str, message: &str) -> Diagnostic {
+        let mut warning = diagnostic(message);
+        warning.level = "warning".into();
+        warning.code = Some(crate::check::Code { code: lint.into() });
+        warning
+    }
+
+    #[test]
+    fn a_clone_of_a_reference_names_the_type() {
+        let mut warning = warning(
+            "noop_method_call",
+            "call to `.clone()` on a reference in this situation does nothing",
+        );
+        warning.children.push(diagnostic(
+            "the type `Order` does not implement `Clone`, so calling `clone` on `&Order` \
+             copies the reference, which does not do anything and can be removed",
+        ));
+        assert_eq!(pairs(&attribute(&warning)), [("Order", Trait::Clone)]);
+    }
+
+    #[test]
+    fn dead_code_is_about_the_derives_of_the_type_it_is_in() {
+        let mut field = warning("dead_code", "field `name` is never read");
+        let mut on_type = span(
+            "/w/src/lib.rs",
+            Some("field in this struct"),
+            "struct Row {",
+            "Row",
+        );
+        on_type.is_primary = false;
+        field.spans.push(on_type);
+        field
+            .spans
+            .push(span("/w/src/lib.rs", None, "    name: String,", "name"));
+        let needs = attribute(&field);
+        assert!(needs.iter().all(|n| n.type_name == "Row"));
+        assert!(
+            needs
+                .iter()
+                .all(|n| n.defined_in == Some("/w/src/lib.rs".into()))
+        );
+        let traits: Vec<Trait> = needs.iter().map(|n| n.tr).collect();
+        assert!(traits.contains(&Trait::PartialEq) && traits.contains(&Trait::Serialize));
+        // The compiler does not count these two as a use of a field.
+        assert!(!traits.contains(&Trait::Clone) && !traits.contains(&Trait::Debug));
+        assert!(!traits.contains(&Trait::Copy) && !traits.contains(&Trait::Eq));
+
+        let mut never_built = warning("dead_code", "struct `Draft` is never constructed");
+        never_built
+            .spans
+            .push(span("/w/src/lib.rs", None, "struct Draft {", "Draft"));
+        let needs = attribute(&never_built);
+        assert!(needs.iter().all(|n| n.type_name == "Draft"));
+        assert!(needs.iter().any(|n| n.tr == Trait::Default));
+    }
+
+    #[test]
+    fn a_lint_on_the_definition_names_the_trait_it_asks_for() {
+        let mut missing = warning(
+            "missing_debug_implementations",
+            "type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation",
+        );
+        missing.spans.push(span(
+            "/w/src/lib.rs",
+            None,
+            "pub struct Shown {",
+            "pub struct Shown {",
+        ));
+        let needs = attribute(&missing);
+        assert_eq!(pairs(&needs), [("Shown", Trait::Debug)]);
+        assert_eq!(needs[0].defined_in, Some("/w/src/lib.rs".into()));
+        // The same text as an error is not read this way.
+        missing.level = "error".into();
+        assert!(attribute(&missing).is_empty());
     }
 
     #[test]

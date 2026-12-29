@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use clap::Parser;
 
-use crate::check::{Check, Outcome};
+use crate::check::{Check, Outcome, Source};
 use crate::solve::{Round, Step};
 use crate::workspace::{Build, BuildError, Candidate, DeriveId, Tree, Workspace};
 
@@ -192,6 +192,7 @@ fn run(args: &Args) -> Result<bool, String> {
         fixed: args.fix,
         imports_removed: 0,
         unused: Vec::new(),
+        kept_for_warnings: Vec::new(),
     };
     if candidates.is_empty() {
         if args.json {
@@ -254,6 +255,10 @@ fn run(args: &Args) -> Result<bool, String> {
         .iter()
         .filter(|c| found.unused.contains(&c.id))
         .collect();
+    let kept_for_warnings: Vec<(&Candidate, &str)> = candidates
+        .iter()
+        .filter_map(|c| Some((c, found.kept_for_warnings.get(&c.id)?.as_str())))
+        .collect();
     let mut imports_removed = 0;
     if args.fix {
         tree.keep(&found.unused).map_err(|e| e.to_string())?;
@@ -275,6 +280,7 @@ fn run(args: &Args) -> Result<bool, String> {
             rounds: found.rounds,
             imports_removed,
             unused: unused.clone(),
+            kept_for_warnings,
             ..empty
         };
         println!("{}", report::json(&result));
@@ -298,6 +304,11 @@ fn run(args: &Args) -> Result<bool, String> {
     }
     if !unused.is_empty() && !args.fix && !args.quiet {
         eprintln!("run `cargo underive --fix` to remove them");
+    }
+    let kept = report::kept(&kept_for_warnings, &base);
+    if !kept.is_empty() {
+        println!();
+        print!("{kept}");
     }
     Ok(!unused.is_empty())
 }
@@ -389,10 +400,11 @@ fn describe(round: &Round) -> String {
         ..
     } = round;
     let count = |n: &usize, what: &str| format!("{n} {what}{}", if *n == 1 { "" } else { "s" });
-    let mut errors = count(errors, "error");
-    if round.in_doc_tests {
-        errors.push_str(" in the doc tests");
-    }
+    let errors = match round.errors_from {
+        Source::Compiler => count(errors, "error"),
+        Source::NewWarnings => count(errors, "new warning"),
+        Source::DocTests => format!("{} in the doc tests", count(errors, "error")),
+    };
     let restored = count(restored, "derive");
     let what = match round.step {
         Step::Compiled => "compiles".to_owned(),
@@ -426,7 +438,7 @@ mod tests {
             step: Step::Restored,
             restored: 5,
             unread: Vec::new(),
-            in_doc_tests: false,
+            errors_from: Source::Compiler,
         };
         assert_eq!(
             describe(&round),
@@ -439,7 +451,7 @@ mod tests {
             step: Step::Compiled,
             restored: 0,
             unread: Vec::new(),
-            in_doc_tests: false,
+            errors_from: Source::Compiler,
         };
         assert_eq!(describe(&round), "round 4: 35 derives removed, compiles");
         let round = Round {
@@ -449,7 +461,7 @@ mod tests {
             step: Step::Restored,
             restored: 1,
             unread: Vec::new(),
-            in_doc_tests: true,
+            errors_from: Source::DocTests,
         };
         assert_eq!(
             describe(&round),

@@ -281,7 +281,7 @@ fn json_is_the_only_thing_on_standard_output() {
     let json = lines[0];
     assert!(
         json.starts_with(
-            r#"{"candidates":9,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"rounds":"#
+            r#"{"candidates":9,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"rounds":"#
         ),
         "{json}"
     );
@@ -512,6 +512,59 @@ fn the_manifest_path_picks_the_workspace() {
     );
     // Outside the workspace, paths are shown from its root.
     assert!(run.stdout.starts_with("src/lib.rs:"), "{}", run.stdout);
+}
+
+#[test]
+fn a_derive_whose_removal_leaves_a_new_warning_is_kept_and_listed() {
+    let copy = Copy::of("warnings", "warnings");
+    let before = copy.read("src/lib.rs");
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/lib.rs:6   Order  Debug
+src/lib.rs:13  Row    Debug
+src/lib.rs:20  Shown  Clone
+src/lib.rs:27  Stale  Clone
+
+4 of 7 derives can be removed
+
+3 derives are kept because the compiler warns without them:
+src/lib.rs:6   Order  Clone      call to `.clone()` on a reference in this situation does nothing
+src/lib.rs:13  Row    PartialEq  field `name` is never read
+src/lib.rs:20  Shown  Debug      type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+"
+    );
+    assert!(
+        run.stderr
+            .contains("round 1: 7 derives removed, 3 new warnings, 3 derives put back"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(copy.read("src/lib.rs"), before);
+
+    // After `--fix` the compiler says what it said before, and no more.
+    let warnings = |copy: &Copy| {
+        let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .current_dir(copy.path())
+            .args(["check", "--all-targets", "--message-format=short"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut lines: Vec<String> = stderr
+            .lines()
+            .filter_map(|line| line.split_once(": warning: "))
+            .map(|(_, message)| message.to_owned())
+            .collect();
+        lines.sort();
+        lines
+    };
+    let warned = warnings(&copy);
+    assert_eq!(warned, ["field `spare` is never read"]);
+    let fixed = copy.underive(&["--fix", "--allow-dirty", "--quiet"]);
+    assert_eq!(fixed.code, 0, "{}", fixed.stderr);
+    assert_eq!(warnings(&copy), warned);
 }
 
 /// Puts a doc test at the top of the fixture's library.

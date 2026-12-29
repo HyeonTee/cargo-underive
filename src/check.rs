@@ -101,6 +101,8 @@ pub struct Outcome {
     pub errors: Vec<Diagnostic>,
     /// The compiler's warnings about imports that nothing uses.
     pub unused_imports: Vec<Diagnostic>,
+    /// Every other warning of a lint.
+    pub warnings: Vec<Diagnostic>,
     /// The source files that went into the targets that compiled, as the compiler's
     /// dependency files list them. A file of the workspace that is missing here was not
     /// part of any target, or sits behind a `#[cfg]` that was off.
@@ -111,9 +113,44 @@ pub struct Outcome {
     /// The manifests of the packages of which cargo compiled a target in this run, and did
     /// not take it from its cache.
     pub rebuilt: BTreeSet<PathBuf>,
-    /// The errors are from the doc tests, which were compiled because everything else
-    /// compiled (ADR-0007).
-    pub in_doc_tests: bool,
+    /// Where the errors are from, when it did not succeed.
+    pub errors_from: Source,
+}
+
+/// What a compile that did not succeed has as its errors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source {
+    /// The compiler's errors.
+    Compiler,
+    /// It compiled, with warnings that the unchanged workspace does not have (ADR-0008).
+    NewWarnings,
+    /// The errors of the doc tests, which were compiled because everything else compiled
+    /// (ADR-0007).
+    DocTests,
+}
+
+/// What tells one warning from another across edits: the file, the lint and the message.
+/// Line numbers move when derives are removed.
+pub type WarningKey = (PathBuf, String, String);
+
+/// How many warnings there are of each kind.
+pub fn count_warnings(warnings: &[Diagnostic]) -> BTreeMap<WarningKey, usize> {
+    let mut counts = BTreeMap::new();
+    for warning in warnings {
+        *counts.entry(warning_key(warning)).or_default() += 1;
+    }
+    counts
+}
+
+fn warning_key(warning: &Diagnostic) -> WarningKey {
+    let file = warning
+        .spans
+        .iter()
+        .find(|span| span.is_primary)
+        .map(|span| span.file_name.clone())
+        .unwrap_or_default();
+    let lint = warning.code().unwrap_or("").to_owned();
+    (file, lint, warning.message.clone())
 }
 
 /// What compiling the doc tests of the workspace gave ([`Check::doc_tests`]).
@@ -198,6 +235,9 @@ pub struct Check {
     /// The files this configuration compiles, once a compile has told. A file that is only
     /// part of the crate with a feature on is not in the set of a compile without it.
     pub sources: Option<BTreeSet<PathBuf>>,
+    /// The warnings of the unchanged workspace in this configuration, once a compile has
+    /// told ([`count_warnings`]).
+    pub known_warnings: Option<BTreeMap<WarningKey, usize>>,
 }
 
 /// Set once the process was asked to stop.
@@ -295,7 +335,25 @@ impl Check {
             target_dir: None,
             lint_cap: None,
             sources: None,
+            known_warnings: None,
         }
+    }
+
+    /// The warnings of a compile that the unchanged workspace does not have (ADR-0008).
+    /// Nothing is new while the warnings of the unchanged workspace are not known.
+    pub fn new_warnings(&self, outcome: &Outcome) -> Vec<Diagnostic> {
+        let Some(known) = &self.known_warnings else {
+            return Vec::new();
+        };
+        let mut left = known.clone();
+        let mut new = Vec::new();
+        for warning in &outcome.warnings {
+            match left.get_mut(&warning_key(warning)) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => new.push(warning.clone()),
+            }
+        }
+        new
     }
 
     /// Compiles every target of every member once.
@@ -394,10 +452,15 @@ impl Check {
         let Parsed {
             mut errors,
             mut unused_imports,
+            mut warnings,
             artifacts,
             rebuilt,
         } = parse(&stdout);
-        for diagnostic in errors.iter_mut().chain(&mut unused_imports) {
+        for diagnostic in errors
+            .iter_mut()
+            .chain(&mut unused_imports)
+            .chain(&mut warnings)
+        {
             make_absolute(diagnostic, &self.root);
         }
         let mut compiled = BTreeSet::new();
@@ -425,10 +488,11 @@ impl Check {
             success,
             errors,
             unused_imports,
+            warnings,
             compiled,
             in_libraries,
             rebuilt,
-            in_doc_tests: false,
+            errors_from: Source::Compiler,
         })
     }
 }
@@ -529,6 +593,7 @@ fn parse(stdout: &str) -> Parsed {
     }
     let mut errors = Vec::new();
     let mut unused_imports = Vec::new();
+    let mut warnings = Vec::new();
     let mut artifacts = Vec::new();
     let mut rebuilt = BTreeSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -563,11 +628,15 @@ fn parse(stdout: &str) -> Parsed {
             errors.push(diagnostic);
         } else if diagnostic.level == "warning" && diagnostic.code() == Some("unused_imports") {
             unused_imports.push(diagnostic);
+        } else if diagnostic.level == "warning" && diagnostic.code().is_some() {
+            // Without the name of a lint it is the count of the warnings, and the like.
+            warnings.push(diagnostic);
         }
     }
     Parsed {
         errors,
         unused_imports,
+        warnings,
         artifacts,
         rebuilt,
     }
@@ -576,6 +645,7 @@ fn parse(stdout: &str) -> Parsed {
 struct Parsed {
     errors: Vec<Diagnostic>,
     unused_imports: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
     /// The files of every artifact, fresh or not, each with whether its target is one that
     /// other crates can depend on.
     artifacts: Vec<(PathBuf, bool)>,
@@ -742,6 +812,65 @@ failures:
     }
 
     #[test]
+    fn a_warning_is_new_when_there_are_more_of_its_kind_than_before() {
+        let warning = |file: &str, message: &str| Diagnostic {
+            message: message.to_owned(),
+            code: Some(Code {
+                code: "dead_code".to_owned(),
+            }),
+            level: "warning".to_owned(),
+            spans: vec![Span {
+                file_name: file.into(),
+                is_primary: true,
+                ..Span::default()
+            }],
+            children: Vec::new(),
+        };
+        let outcome = |warnings: Vec<Diagnostic>| Outcome {
+            success: true,
+            errors: Vec::new(),
+            unused_imports: Vec::new(),
+            warnings,
+            compiled: BTreeSet::new(),
+            in_libraries: BTreeSet::new(),
+            rebuilt: BTreeSet::new(),
+            errors_from: Source::Compiler,
+        };
+        let before = [
+            warning("/w/a.rs", "field `x` is never read"),
+            warning("/w/a.rs", "field `x` is never read"),
+        ];
+        let mut check = Check::new("/w");
+        // Nothing is new before the warnings of the unchanged workspace are known.
+        assert!(check.new_warnings(&outcome(before.to_vec())).is_empty());
+        check.known_warnings = Some(count_warnings(&before));
+
+        assert!(check.new_warnings(&outcome(before.to_vec())).is_empty());
+        assert!(check.new_warnings(&outcome(Vec::new())).is_empty());
+        // A third of the same kind, the same message in another file, and another message.
+        let after = vec![
+            before[0].clone(),
+            before[1].clone(),
+            warning("/w/a.rs", "field `x` is never read"),
+            warning("/w/b.rs", "field `x` is never read"),
+            warning("/w/a.rs", "field `y` is never read"),
+        ];
+        let new = check.new_warnings(&outcome(after));
+        let files: Vec<(&str, &str)> = new
+            .iter()
+            .map(|w| (w.spans[0].file_name.to_str().unwrap(), w.message.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("/w/a.rs", "field `x` is never read"),
+                ("/w/b.rs", "field `x` is never read"),
+                ("/w/a.rs", "field `y` is never read"),
+            ]
+        );
+    }
+
+    #[test]
     fn errors_are_read_and_everything_else_is_skipped() {
         let stdout = concat!(
             r#"{"reason":"compiler-artifact","package_id":"p","target":{"name":"x","kind":["lib"]},"filenames":["/t/debug/deps/libx-1a.rmeta"],"manifest_path":"/w/Cargo.toml","fresh":false}"#,
@@ -763,9 +892,12 @@ failures:
         let Parsed {
             errors,
             unused_imports,
+            warnings,
             artifacts,
             rebuilt,
         } = parse(stdout);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code(), Some("unused_variables"));
         assert_eq!(unused_imports.len(), 1);
         assert_eq!(unused_imports[0].message, "unused import: `x::Y`");
         assert_eq!(errors[0].code(), Some("E0277"));

@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::attribute::{self, Need};
-use crate::check::Diagnostic;
+use crate::check::{Diagnostic, Source};
 use crate::scan::Trait;
 use crate::workspace::{Build, BuildError, Candidate, DeriveId};
 
@@ -49,13 +49,17 @@ pub struct Round {
     /// The errors of a round that had to guess, each as one line: the precise reading
     /// named no removed derive in them.
     pub unread: Vec<String>,
-    /// The errors are from the doc tests: everything else compiled.
-    pub in_doc_tests: bool,
+    /// Where the errors are from.
+    pub errors_from: Source,
 }
 
 pub struct Found {
     pub unused: BTreeSet<DeriveId>,
     pub rounds: usize,
+    /// The candidates that are used only in the sense of ADR-0008: the workspace compiles
+    /// without them, with a warning it does not have now. Each has the message of that
+    /// warning.
+    pub kept_for_warnings: BTreeMap<DeriveId, String>,
 }
 
 /// Finds the unused derives among `candidates`.
@@ -73,6 +77,7 @@ pub fn search(
         rounds: 0,
         open: None,
         failed: BTreeMap::new(),
+        kept_for_warnings: BTreeMap::new(),
     };
     let all: BTreeSet<DeriveId> = candidates.iter().map(|c| c.id).collect();
     let mut unused = if all.is_empty() {
@@ -93,9 +98,13 @@ pub fn search(
         }
         unused.extend(more);
     }
+    // A second look may have removed what a guess had restored.
+    let mut kept_for_warnings = search.kept_for_warnings;
+    kept_for_warnings.retain(|id, _| !unused.contains(id));
     Ok(Found {
         unused,
         rounds: search.rounds,
+        kept_for_warnings,
     })
 }
 
@@ -106,8 +115,10 @@ struct Search<'a> {
     rounds: usize,
     /// What was removed, apart from the base, at the first round that had to guess.
     open: Option<BTreeSet<DeriveId>>,
-    /// The removed sets that did not compile, each with its errors.
-    failed: BTreeMap<BTreeSet<DeriveId>, Vec<Diagnostic>>,
+    /// The removed sets that did not compile, each with its errors and where they are from.
+    failed: BTreeMap<BTreeSet<DeriveId>, (Vec<Diagnostic>, Source)>,
+    /// The candidates that were restored for a new warning, each with its message.
+    kept_for_warnings: BTreeMap<DeriveId, String>,
 }
 
 impl Search<'_> {
@@ -126,9 +137,8 @@ impl Search<'_> {
             // That is not a round, and nothing is shown for it.
             let known = self.failed.get(&removed).cloned();
             let compiled = known.is_none();
-            let mut in_doc_tests = false;
-            let errors = match known {
-                Some(errors) => errors,
+            let (errors, errors_from) = match known {
+                Some(known) => known,
                 None => {
                     let outcome = self.build.build(&removed)?;
                     self.rounds += 1;
@@ -140,13 +150,13 @@ impl Search<'_> {
                             step: Step::Compiled,
                             restored: 0,
                             unread: Vec::new(),
-                            in_doc_tests: false,
+                            errors_from: Source::Compiler,
                         });
                         return Ok(trying);
                     }
-                    in_doc_tests = outcome.in_doc_tests;
-                    self.failed.insert(removed.clone(), outcome.errors.clone());
-                    outcome.errors
+                    let failed = (outcome.errors, outcome.errors_from);
+                    self.failed.insert(removed.clone(), failed.clone());
+                    failed
                 }
             };
             let mut round = Round {
@@ -156,17 +166,25 @@ impl Search<'_> {
                 step: Step::Restored,
                 restored: 0,
                 unread: Vec::new(),
-                in_doc_tests,
+                errors_from,
             };
 
-            let mut restore = self.named(&errors, &trying, attribute::attribute);
+            let mut read: fn(&Diagnostic) -> Vec<Need> = attribute::attribute;
+            let mut restore = self.named(&errors, &trying, read);
             if restore.is_empty() {
-                restore = self.named(&errors, &trying, attribute::attribute_loosely);
+                read = attribute::attribute_loosely;
+                restore = self.named(&errors, &trying, read);
                 round.step = Step::RestoredLoosely;
                 round.unread = errors.iter().map(one_line).collect();
                 self.open.get_or_insert_with(|| trying.clone());
             }
             if !restore.is_empty() {
+                if errors_from == Source::NewWarnings {
+                    for warning in &errors {
+                        let named = self.named(std::slice::from_ref(warning), &trying, read);
+                        self.keep_for(warning, named);
+                    }
+                }
                 round.restored = restore.len();
                 self.show(compiled, &round);
                 trying.retain(|id| !restore.contains(id));
@@ -178,6 +196,9 @@ impl Search<'_> {
 
             self.open.get_or_insert_with(|| trying.clone());
             if trying.len() == 1 {
+                if let (Source::NewWarnings, Some(warning)) = (errors_from, errors.first()) {
+                    self.keep_for(warning, trying.clone());
+                }
                 round.step = Step::Isolated;
                 round.restored = 1;
                 self.show(compiled, &round);
@@ -194,6 +215,16 @@ impl Search<'_> {
             let with_first: BTreeSet<DeriveId> = base.union(&unused).copied().collect();
             unused.extend(self.settle(&with_first, second)?);
             return Ok(unused);
+        }
+    }
+
+    /// Notes that these candidates are restored because of this warning.
+    fn keep_for(&mut self, warning: &Diagnostic, candidates: BTreeSet<DeriveId>) {
+        let message = warning.message.lines().next().unwrap_or("");
+        for id in candidates {
+            self.kept_for_warnings
+                .entry(id)
+                .or_insert_with(|| message.to_owned());
         }
     }
 
@@ -337,7 +368,8 @@ mod tests {
                 in_libraries: BTreeSet::new(),
                 rebuilt: BTreeSet::new(),
                 unused_imports: Vec::new(),
-                in_doc_tests: false,
+                warnings: Vec::new(),
+                errors_from: Source::Compiler,
             })
         }
     }
@@ -714,12 +746,13 @@ mod tests {
         fixture_features: "features",
         fixture_workspace: "workspace",
         fixture_doc_tests: "doc-tests",
+        fixture_warnings: "warnings",
     }
 
     /// `imports` is left out: it only compiles with the lints capped, which takes the
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 17);
+        assert_eq!(testutil::fixtures().len(), 18);
     }
 }
