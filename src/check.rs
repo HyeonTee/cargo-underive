@@ -232,6 +232,9 @@ pub struct Check {
     /// so that a denied lint stays a warning (ADR-0005), and in place of each doc test so
     /// that none is run (ADR-0007). `None` compiles as cargo would, and runs the doc tests.
     pub lint_cap: Option<PathBuf>,
+    /// Compile with `cargo clippy` in place of `cargo check`, so that the warnings are
+    /// clippy's as well as the compiler's (ADR-0010).
+    pub clippy: bool,
     /// The files this configuration compiles, once a compile has told. A file that is only
     /// part of the crate with a feature on is not in the set of a compile without it.
     pub sources: Option<BTreeSet<PathBuf>>,
@@ -312,6 +315,18 @@ pub const WRAPPER_ENV: &str = "CARGO_UNDERIVE_RUSTC_WRAPPER";
 /// test (ADR-0007). The doc test's executable and its arguments follow.
 pub const RUNNER_ARG: &str = "--stand-in-for-a-doc-test";
 
+/// Whether `cargo clippy` can be run with the toolchain that is in use.
+pub fn clippy_is_installed() -> bool {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    Command::new(cargo)
+        .args(["clippy", "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// The platform cargo compiles for when no target is named, as `cargo -vV` prints it.
 pub fn host() -> Option<String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -334,6 +349,7 @@ impl Check {
             target: None,
             target_dir: None,
             lint_cap: None,
+            clippy: false,
             sources: None,
             known_warnings: None,
         }
@@ -380,8 +396,10 @@ impl Check {
         if let Some(dir) = &self.target_dir {
             cargo.arg("--target-dir").arg(dir);
         }
-        // A wrapper the user has set stays in charge: two cannot be chained.
+        // A wrapper the user has set stays in charge: two cannot be chained. `cargo clippy`
+        // is one itself, and takes the cap as an argument of its own.
         if let Some(wrapper) = &self.lint_cap
+            && command.first() != Some(&"clippy")
             && std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
         {
             cargo
@@ -443,9 +461,15 @@ impl Check {
     }
 
     pub fn run(&self) -> Result<Outcome, CheckError> {
-        let mut command = self.cargo(&["check", "--workspace", "--all-targets", "--keep-going"]);
+        let check = if self.clippy { "clippy" } else { "check" };
+        let mut command = self.cargo(&[check, "--workspace", "--all-targets", "--keep-going"]);
         if let Some(target) = &self.target {
             command.arg("--target").arg(target);
+        }
+        // What follows `--` goes to the compiler for the workspace's crates, as the
+        // wrapper's cap does without clippy (ADR-0005).
+        if self.clippy && self.lint_cap.is_some() {
+            command.args(["--", "--cap-lints", "warn"]);
         }
         let output = output_of(&mut command).map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);

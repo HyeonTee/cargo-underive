@@ -113,6 +113,8 @@ pub struct Result<'a> {
     pub configurations: &'a [String],
     /// The names of the traits whose derives were checked (ADR-0009).
     pub traits: Vec<&'static str>,
+    /// The workspace was compiled with clippy (ADR-0010).
+    pub clippy: bool,
     pub candidates: usize,
     pub rounds: usize,
     pub fixed: bool,
@@ -163,6 +165,7 @@ pub fn json(result: &Result) -> String {
         "workspace_root": result.workspace_root.to_string_lossy(),
         "configurations": result.configurations,
         "traits": result.traits,
+        "clippy": result.clippy,
         "candidates": result.candidates,
         "rounds": result.rounds,
         "fixed": result.fixed,
@@ -248,6 +251,7 @@ crates/a/src/lib.rs:8  주문      Clone
             workspace_root: Path::new("/w"),
             configurations: &configurations,
             traits: vec!["Hash", "PartialOrd"],
+            clippy: false,
             candidates: 7,
             rounds: 3,
             fixed: false,
@@ -262,6 +266,7 @@ crates/a/src/lib.rs:8  주문      Clone
                 "workspace_root": "/w",
                 "configurations": ["default features", "all features"],
                 "traits": ["Hash", "PartialOrd"],
+                "clippy": false,
                 "candidates": 7,
                 "rounds": 3,
                 "fixed": false,

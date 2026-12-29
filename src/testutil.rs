@@ -76,6 +76,7 @@ pub fn check(name: &str) -> crate::check::Check {
                 .join(name),
         ),
         lint_cap: None,
+        clippy: false,
         sources: None,
         known_warnings: None,
     }

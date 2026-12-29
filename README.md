@@ -63,6 +63,7 @@ cargo underive --target <TRIPLE>        also compile for this platform
 cargo underive --skip <TRAITS>          leave the derives of these traits alone
 cargo underive --only <TRAITS>          check the derives of these traits and no others
 cargo underive --all-traits             check every trait, whatever Cargo.toml says
+cargo underive --clippy                 compile with clippy, and keep what clippy asks for
 cargo underive --json           print the result as JSON
 cargo underive --quiet          print only the result
 cargo underive --verbose        also print the compiler errors it could not read
@@ -140,7 +141,9 @@ A derive is also used when the workspace compiles without it only with a warning
 src/table.rs:5  Table  PartialEq  field `loaded` is never read
 ```
 
-Here nothing compares two tables, and the derived `PartialEq` is the only code that reads `loaded`. The derive goes once the field does. Only the compiler's own lints are looked at, as the workspace has set them; clippy is not run.
+Here nothing compares two tables, and the derived `PartialEq` is the only code that reads `loaded`. The derive goes once the field does. The lints are looked at as the workspace has set them.
+
+That covers the compiler's own lints. If the workspace holds itself to clippy as well, run `cargo underive --clippy`, or write `clippy = true` in the `underive` table of `Cargo.toml`. The workspace is then compiled with `cargo clippy`, and a derive is also kept when clippy warns without it: `Copy` on a type that has a `to_*` method taking `self`, for one.
 
 ## JSON
 
@@ -151,6 +154,7 @@ Here nothing compares two tables, and the derived `PartialEq` is the only code t
   "workspace_root": "/path/to/workspace",
   "configurations": ["default features", "all features"],
   "traits": ["Clone", "PartialEq", "PartialOrd", "Ord", "Hash", "Default", "Serialize", "Deserialize"],
+  "clippy": false,
   "candidates": 214,
   "rounds": 4,
   "fixed": false,
@@ -164,7 +168,7 @@ Here nothing compares two tables, and the derived `PartialEq` is the only code t
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked. `kept_for_warnings` has the derives that stay because the compiler warns without them.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
+use crate::attribute;
 use crate::select::Settings;
 
 use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome, Source};
@@ -351,6 +352,34 @@ fn rust_files(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(), Works
     Ok(())
 }
 
+/// Adds to each warning the type whose `impl` block it is in, as a note the attribution
+/// reads ([`attribute::IN_AN_IMPL_OF`]). A lint on a method names the method, and the derive
+/// it is about is one of the type's. The files are read as they are now, with the derives
+/// of this round removed, since that is what the lines of the warnings count in.
+fn say_where(warnings: &mut [Diagnostic]) {
+    let mut sources: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    for warning in warnings {
+        let Some(span) = warning.spans.iter().find(|span| span.is_primary) else {
+            continue;
+        };
+        let source = sources
+            .entry(span.file_name.clone())
+            .or_insert_with(|| std::fs::read_to_string(&span.file_name).ok());
+        let name = source
+            .as_deref()
+            .and_then(|source| scan::impl_type_at(source, span.line_start));
+        if let Some(name) = name {
+            warning.children.push(Diagnostic {
+                message: format!("{}{name}`", attribute::IN_AN_IMPL_OF),
+                code: None,
+                level: "note".to_owned(),
+                spans: Vec::new(),
+                children: Vec::new(),
+            });
+        }
+    }
+}
+
 /// Something that can say whether the workspace compiles without a set of derives.
 pub trait Build {
     fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError>;
@@ -618,8 +647,9 @@ impl Build for Tree<'_> {
             if !outcome.success {
                 return Ok(outcome);
             }
-            let new = check.new_warnings(&outcome);
+            let mut new = check.new_warnings(&outcome);
             if !new.is_empty() {
+                say_where(&mut new);
                 outcome.success = false;
                 outcome.errors = new;
                 outcome.errors_from = Source::NewWarnings;

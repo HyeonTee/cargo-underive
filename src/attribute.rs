@@ -154,6 +154,10 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
     needs
 }
 
+/// The start of the note that the search adds to a new warning that is inside an `impl`
+/// block: the type's name and a backquote follow.
+pub const IN_AN_IMPL_OF: &str = "in an impl of `";
+
 /// The needs of a warning that is about a type, and not about a use of it (ADR-0008).
 /// Such a warning shows the type by where it is:
 ///
@@ -167,6 +171,20 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
 /// that read the field or built the type is gone. That can be any but `Clone` and `Debug`,
 /// which the compiler does not count as a use, and `Copy` and `Eq`, which have no code.
 fn of_warning(diagnostic: &Diagnostic) -> Vec<Need> {
+    // clippy accepts `to_*`, `as_*` and the like with `self` by value for a type that is
+    // `Copy`. It names the method, so the type is the one the search has added (ADR-0010).
+    if diagnostic.code() == Some("clippy::wrong_self_convention") {
+        return diagnostic
+            .children
+            .iter()
+            .flat_map(|note| captures(&note.message, &[IN_AN_IMPL_OF, "`"]))
+            .map(|c| Need {
+                type_name: c[0].to_owned(),
+                tr: Trait::Copy,
+                defined_in: None,
+            })
+            .collect();
+    }
     let dead_code = diagnostic.code() == Some("dead_code");
     let mut types: BTreeSet<(String, Option<PathBuf>)> = BTreeSet::new();
     for span in &diagnostic.spans {
@@ -630,6 +648,31 @@ mod tests {
         let needs = attribute(&never_built);
         assert!(needs.iter().all(|n| n.type_name == "Draft"));
         assert!(needs.iter().any(|n| n.tr == Trait::Default));
+    }
+
+    #[test]
+    fn a_method_that_takes_self_by_value_is_about_copy_on_its_type() {
+        let mut convention = warning(
+            "clippy::wrong_self_convention",
+            "methods called `as_*` usually take `self` by reference or `self` by mutable reference",
+        );
+        convention.spans.push(span(
+            "/w/src/lib.rs",
+            None,
+            "    fn as_code(self) -> u8 {",
+            "self",
+        ));
+        // Where the method is, the warning does not say.
+        assert!(attribute(&convention).is_empty());
+        convention
+            .children
+            .push(diagnostic(&format!("{IN_AN_IMPL_OF}Outcome`")));
+        assert_eq!(pairs(&attribute(&convention)), [("Outcome", Trait::Copy)]);
+        // The note alone says nothing about another lint.
+        convention.code = Some(crate::check::Code {
+            code: "clippy::needless_pass_by_value".into(),
+        });
+        assert!(attribute(&convention).is_empty());
     }
 
     #[test]

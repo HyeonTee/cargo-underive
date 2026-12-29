@@ -11,6 +11,7 @@ use crate::scan::Trait;
 /// ```toml
 /// [workspace.metadata.underive]
 /// skip = ["Debug", "Eq", "Copy"]
+/// clippy = true
 /// ```
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,9 @@ pub struct Settings {
     pub skip: Vec<String>,
     #[serde(default)]
     pub only: Vec<String>,
+    /// Compile with clippy (ADR-0010).
+    #[serde(default)]
+    pub clippy: bool,
 }
 
 /// The traits whose derives are candidates.
@@ -163,7 +167,9 @@ mod tests {
         let settings: Settings =
             serde_json::from_value(serde_json::json!({"skip": ["Debug", "Eq"]})).unwrap();
         assert_eq!(settings.skip, ["Debug", "Eq"]);
-        assert!(settings.only.is_empty());
+        assert!(settings.only.is_empty() && !settings.clippy);
+        let clippy: Settings = serde_json::from_value(serde_json::json!({"clippy": true})).unwrap();
+        assert!(clippy.clippy && clippy.skip.is_empty());
         let unknown = serde_json::from_value::<Settings>(serde_json::json!({"skp": ["Debug"]}));
         assert!(
             unknown

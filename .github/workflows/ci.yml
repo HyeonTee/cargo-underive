@@ -95,7 +95,9 @@ jobs:
             toolchain="$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)"
           fi
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-      - run: rustup toolchain install "${{ steps.pick.outputs.toolchain }}" --profile minimal
+      # clippy is for the test of `--clippy`, which is skipped where it is not installed. A
+      # nightly without it is not taken.
+      - run: rustup toolchain install "${{ steps.pick.outputs.toolchain }}" --profile minimal --component clippy --allow-downgrade
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.toolchain }}

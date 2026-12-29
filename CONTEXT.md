@@ -41,7 +41,7 @@ A candidate that can be removed, together with every other unused derive, and th
 _Avoid_: dead derive, redundant derive
 
 **New warning**:
-A warning of a compile that the unchanged workspace does not have: there are more of its file, lint and message than before. Unused imports are not counted.
+A warning of a compile that the unchanged workspace does not have: there are more of its file, lint and message than before. Unused imports are not counted. The warnings are the compiler's, and clippy's as well when the search compiles with clippy.
 
 **Kept for a warning**:
 Said of a used derive that the workspace compiles without, with a new warning. It is listed with the warning, apart from the unused derives.

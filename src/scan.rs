@@ -270,6 +270,35 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
     })
 }
 
+/// The name of the type whose `impl` block holds `line`, the innermost one when impls are
+/// nested. The lines are counted from 1.
+pub fn impl_type_at(source: &str, line: usize) -> Option<String> {
+    struct Finder {
+        line: usize,
+        /// The first line and the type of the innermost impl so far.
+        found: Option<(usize, String)>,
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            let first = item.impl_token.span.start().line;
+            let last = item.brace_token.span.close().end().line;
+            let inner = self.found.as_ref().is_none_or(|(line, _)| first >= *line);
+            if (first..=last).contains(&self.line)
+                && inner
+                && let syn::Type::Path(path) = &*item.self_ty
+                && let Some(name) = path.path.segments.last()
+            {
+                self.found = Some((first, name.ident.to_string()));
+            }
+            visit::visit_item_impl(self, item);
+        }
+    }
+    let file = syn::parse_file(source).ok()?;
+    let mut finder = Finder { line, found: None };
+    finder.visit_file(&file);
+    finder.found.map(|(_, name)| name)
+}
+
 /// The lines that start inside a literal, such as the second line of a string.
 fn lines_in_literals(source: &str) -> BTreeSet<usize> {
     fn walk(tokens: proc_macro2::TokenStream, lines: &mut BTreeSet<usize>) {
@@ -651,6 +680,33 @@ fn f() {}
             stray[2].1.contains("not on a derive attribute"),
             "{stray:?}"
         );
+    }
+
+    #[test]
+    fn the_impl_a_line_is_in_names_its_type() {
+        let source = "\
+struct A;
+impl A {
+    fn f(self) {}
+}
+impl std::fmt::Display for path::B<u8> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Inner;
+        impl Inner {
+            fn g(self) {}
+        }
+        Ok(())
+    }
+}
+fn free() {}
+";
+        assert_eq!(impl_type_at(source, 3).as_deref(), Some("A"));
+        assert_eq!(impl_type_at(source, 6).as_deref(), Some("B"));
+        assert_eq!(impl_type_at(source, 9).as_deref(), Some("Inner"));
+        assert_eq!(impl_type_at(source, 11).as_deref(), Some("B"));
+        assert_eq!(impl_type_at(source, 1), None);
+        assert_eq!(impl_type_at(source, 14), None);
+        assert_eq!(impl_type_at("not rust {", 1), None);
     }
 
     #[test]

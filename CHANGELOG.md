@@ -2,6 +2,10 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- `--clippy` compiles with `cargo clippy` in place of `cargo check`, so that a derive is also kept when the workspace compiles without it only with a new warning of clippy, and `--fix` leaves a workspace that still passes `cargo clippy -- -D warnings`. That happened with `Copy` on a type whose `to_*` or `as_*` method takes `self` by value (`wrong_self_convention`). `clippy = true` in the `underive` table of `Cargo.toml` asks for the same. The JSON says whether clippy was used, in `clippy`.
+
 ## 0.6.0 (2026-12-29)
 
 - `--skip <TRAITS>` leaves the derives of those traits alone, and `--only <TRAITS>` checks those and no others: `cargo underive --skip Debug,Eq,Copy`. The same can be written in `Cargo.toml`, as `skip` or `only` in `[workspace.metadata.underive]`, or in `[package.metadata.underive]` for a package that is not in a workspace. The command line takes the place of the table, and `--all-traits` checks every trait whatever the table says.

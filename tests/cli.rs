@@ -281,7 +281,7 @@ fn json_is_the_only_thing_on_standard_output() {
     let json = lines[0];
     assert!(
         json.starts_with(
-            r#"{"candidates":9,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"rounds":"#
+            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"rounds":"#
         ),
         "{json}"
     );
@@ -689,7 +689,7 @@ fn cargo_toml_chooses_the_traits_and_the_command_line_takes_its_place() {
     for (table, error) in [
         (
             "skp = [\"Debug\"]",
-            "unknown field `skp`, expected `skip` or `only`",
+            "unknown field `skp`, expected one of `skip`, `only`, `clippy`",
         ),
         (
             "skip = [\"Debgu\"]",
@@ -798,6 +798,88 @@ removed 4 of 13 derives
         fixed.contains(&point.replace(")]", ")] // underive: keep")),
         "{fixed}"
     );
+}
+
+/// Whether clippy is installed for the toolchain the tests run with.
+fn clippy_is_installed() -> bool {
+    Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn clippy_keeps_a_derive_that_only_clippy_asks_for() {
+    let copy = Copy::of("clippy", "clippy");
+    let plain = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(plain.code, 1, "{}", plain.stderr);
+    assert_eq!(
+        plain.stdout,
+        "\
+src/lib.rs:6   Px     Clone, Copy
+src/lib.rs:16  Label  Clone
+
+3 of 4 derives can be removed
+"
+    );
+    if !clippy_is_installed() {
+        eprintln!("skipped: clippy is not installed for this toolchain");
+        return;
+    }
+
+    // The same from the command line and from Cargo.toml.
+    let manifest = copy.read("Cargo.toml");
+    for arguments in [&["--allow-dirty", "--clippy"][..], &["--allow-dirty"]] {
+        let run = copy.underive(arguments);
+        assert_eq!(run.code, 1, "{}", run.stderr);
+        assert!(
+            run.stdout.starts_with(
+                "\
+src/lib.rs:16  Label  Clone
+
+1 of 4 derives can be removed
+
+2 derives are kept because the compiler warns without them:
+src/lib.rs:6  Px  Clone, Copy  "
+            ),
+            "{}\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr
+                .starts_with("checking the workspace as it is, with clippy\n"),
+            "{}",
+            run.stderr
+        );
+        // The warning says which type it is about, so no round has to guess.
+        assert!(!run.stderr.contains("no derive"), "{}", run.stderr);
+        let table = "[package.metadata.underive]\nclippy = true\n";
+        std::fs::write(
+            copy.path().join("Cargo.toml"),
+            format!("{manifest}\n{table}"),
+        )
+        .unwrap();
+    }
+
+    // After `--fix`, clippy has nothing to say.
+    let fixed = copy.underive(&["--fix", "--allow-dirty", "--quiet"]);
+    assert_eq!(fixed.code, 0, "{}", fixed.stderr);
+    assert!(
+        copy.read("src/lib.rs")
+            .contains("#[derive(Clone, Copy)]\npub(crate) struct Px(u32);"),
+    );
+    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .current_dir(copy.path())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["clippy", "--all-targets", "--message-format=short"])
+        .args(["--color", "never"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains(": warning: "), "{stderr}");
 }
 
 /// Puts a doc test at the top of the fixture's library.

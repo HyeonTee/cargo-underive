@@ -77,6 +77,11 @@ struct Args {
     #[arg(long, conflicts_with_all = ["skip", "only"])]
     all_traits: bool,
 
+    /// Compile with clippy, so that a derive is also kept when the workspace compiles
+    /// without it only with a new warning of clippy. Cargo.toml can ask for it as well.
+    #[arg(long)]
+    clippy: bool,
+
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
@@ -173,9 +178,22 @@ fn run(args: &Args) -> Result<bool, String> {
     // longer end it on the spot: the search stops, and the files are put back first.
     ctrlc::set_handler(check::interrupt).map_err(|e| e.to_string())?;
 
-    note("checking the workspace as it is".to_owned());
+    let clippy = args.clippy || workspace.settings.as_ref().is_some_and(|(_, s)| s.clippy);
+    if clippy && !check::clippy_is_installed() {
+        return Err(
+            "clippy is not installed for this toolchain; add it with `rustup component add \
+             clippy`"
+                .to_owned(),
+        );
+    }
+    note(if clippy {
+        "checking the workspace as it is, with clippy".to_owned()
+    } else {
+        "checking the workspace as it is".to_owned()
+    });
     let check = Check {
         lint_cap: std::env::current_exe().ok(),
+        clippy,
         ..Check::new(&workspace.root)
     };
     let request = configure::Request {
@@ -187,7 +205,8 @@ fn run(args: &Args) -> Result<bool, String> {
         if check::interrupted() {
             "interrupted; the source files were not changed".to_owned()
         } else {
-            format!("{e}. Run `cargo check --workspace --all-targets` to see the errors.")
+            let cargo = if clippy { "clippy" } else { "check" };
+            format!("{e}. Run `cargo {cargo} --workspace --all-targets` to see the errors.")
         }
     })?;
     for why in &baseline.left_out {
@@ -226,6 +245,7 @@ fn run(args: &Args) -> Result<bool, String> {
         workspace_root: &workspace.root,
         configurations: &configurations,
         traits: selection.names(),
+        clippy,
         candidates: candidates.len(),
         rounds: 0,
         fixed: args.fix,
@@ -454,13 +474,14 @@ fn describe(round: &Round) -> String {
         Source::NewWarnings => count(errors, "new warning"),
         Source::DocTests => format!("{} in the doc tests", count(errors, "error")),
     };
+    let names = if round.errors == 1 { "names" } else { "name" };
     let restored = count(restored, "derive");
     let what = match round.step {
         Step::Compiled => "compiles".to_owned(),
         Step::Restored => format!("{errors}, {restored} put back"),
         Step::RestoredLoosely => format!("{errors}, {restored} put back on a guess"),
-        Step::Split => format!("{errors} that name no derive, trying half"),
-        Step::Isolated => format!("{errors} that name no derive, 1 derive put back"),
+        Step::Split => format!("{errors} that {names} no derive, trying half"),
+        Step::Isolated => format!("{errors} that {names} no derive, 1 derive put back"),
     };
     format!(
         "round {number}: {} removed, {what}",
