@@ -33,4 +33,4 @@ The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
 | [0007](0007-compile-the-doc-tests-without-running-them.md) | Compile the doc tests when a derive they can use is removed, without running them | Accepted |
 | [0008](0008-a-new-warning-keeps-a-derive.md) | A derive is used when the workspace compiles without it only with a new warning | Accepted |
 | [0009](0009-choose-traits-and-keep-derives.md) | The traits to check are chosen per run, and a comment keeps a derive | Accepted |
-| [0010](0010-search-with-clippy.md) | A search can compile with clippy, and then clippy's warnings keep a derive too | Proposed |
+| [0010](0010-search-with-clippy.md) | A search can compile with clippy, and then clippy's warnings keep a derive too | Accepted |

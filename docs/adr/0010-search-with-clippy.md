@@ -1,6 +1,6 @@
 # ADR-0010: A search can compile with clippy, and then clippy's warnings keep a derive too
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 
 ## Context
