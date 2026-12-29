@@ -1,6 +1,6 @@
 # ADR-0011: The check configurations of a workspace can be written in Cargo.toml
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 
 ## Context
