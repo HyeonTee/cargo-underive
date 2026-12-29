@@ -1,6 +1,6 @@
 # ADR-0012: Say when code is compiled for no platform that is checked
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 
 ## Context

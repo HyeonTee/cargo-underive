@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.9.0 (2026-12-29)
 
 - A run warns when the source has code that is compiled for no platform that is checked, such as `#[cfg(windows)]` on Linux, and names the places. A derive that only such code uses is reported as unused, and nothing said so before. `--target`, or `targets` in `Cargo.toml`, adds the platform. The branches of `cfg_if!` and `cfg_select!` and a `#[cfg_attr(..., path = "...")]` are read too.
 - `--skip-target`, or `skip-targets` in `Cargo.toml`, says that the code for a platform is left out on purpose, and the run does not warn about it. The target need not be installed.
