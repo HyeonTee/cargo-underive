@@ -23,7 +23,10 @@ A round succeeds only when it compiles without a warning that the unchanged work
 - A configuration that compiles with more warnings of a kind than that count fails the round. The warnings beyond the count take the place of the errors: they are read to decide what to restore, and a round that cannot read them guesses or bisects (ADR-0002).
 - Unused imports are not counted. `--fix` removes the ones that removed derives leave (ADR-0005).
 - Only lints are counted, at the levels the workspace gives them. A lint that is allowed says nothing, so a workspace that allows dead code loses the derive.
-- A warning about a use is read as an error is. A warning about a type is read from where it is: the type is the one its span is on, and the trait is the one it names. A warning about dead code names no trait, and stands for the derives that read fields or build the type: `PartialEq`, `PartialOrd`, `Hash`, `Default`, `Serialize` and `Deserialize`.
+- A warning about a use is read as an error is. A warning about a type is read from where it is: the type is the one its span is on, and the trait is the one it names. A warning about dead code names no trait, and stands for the derives whose code can be behind it:
+  - a field that is never read: the derives that read fields, `PartialEq`, `PartialOrd`, `Hash` and `Serialize`;
+  - a variant that is never constructed: the derives that build the type, `Default` and `Deserialize`;
+  - anything else, such as a struct that is never constructed: all six, since the compilers do not agree on what builds a struct.
 - A derive that was restored for a warning is used, and is listed apart from the result with the warning: "kept because the compiler warns without it". It does not count as unused and does not change the exit code. In the JSON it is in `kept_for_warnings`.
 - The doc tests (ADR-0007) are compiled after this, and their warnings are not looked at.
 
@@ -41,7 +44,8 @@ A round succeeds only when it compiles without a warning that the unchanged work
 - After `--fix`, the compiler warns about what it warned about before and nothing else, apart from an import that cannot be removed because another target still uses it.
 - Fewer derives are reported where they were only removable with a warning: 44 where it was 59 in `just`, 158 where it was 161 in `ripgrep`, and the same as before in `fd`, `tokei`, `hyperfine` and `hoga`.
 - The list of kept derives points at code the compiler would call dead. Removing the field and the derive by hand frees what the derive needed in turn.
-- For dead code, every derive of the type that reads fields is restored together, although one of them may be enough to keep the compiler quiet.
+- For dead code, every derive of the type that reads fields is restored together, although one of them may be enough to keep the compiler quiet. Which one to keep would be a choice without a reason, and on eight projects no derive was kept that way: the four that were kept for dead code were each the only reader.
+- Up to 0.9.0 a field that is never read also kept `Default` and `Deserialize`, and a variant that is never constructed also kept the derives that read fields. Those were reported as used, with a warning they have nothing to do with.
 - A workspace with many warnings is searched as before: only what is beyond its own count matters.
 - A use that changes meaning without a warning is still not seen. `wrapper.clone()` on a type that derefs to another calls the other type's `clone` once the wrapper's is gone, and nothing warns.
 - A warning of clippy that appears after `--fix` is not prevented.

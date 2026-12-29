@@ -1,2 +1,3 @@
 src/lib.rs Flag Debug
 src/lib.rs Flag Copy
+src/lib.rs Settings Debug

@@ -9,8 +9,9 @@ struct Order {
 }
 
 /// Nothing compares two rows, and only the derived `PartialEq` reads `name`. Without it
-/// the compiler warns that the field is never read. `Debug` does not count as a read.
-#[derive(Debug, PartialEq)]
+/// the compiler warns that the field is never read. `Debug` does not count as a read, and
+/// `Default` reads nothing.
+#[derive(Debug, PartialEq, Default)]
 struct Row {
     id: u32,
     name: String,
@@ -30,6 +31,15 @@ struct Stale {
     spare: u8,
 }
 
+/// Nothing asks for the default mode, and only the derived `Default` builds `Fast`. Without
+/// it the compiler warns that the variant is never constructed. `Hash` builds nothing.
+#[derive(Default, Hash)]
+enum Mode {
+    #[default]
+    Fast,
+    Slow,
+}
+
 pub fn total(ids: &[u32]) -> u32 {
     let orders: Vec<Order> = ids.iter().map(|&id| Order { id }).collect();
     let row = Row {
@@ -37,6 +47,7 @@ pub fn total(ids: &[u32]) -> u32 {
         name: String::new(),
     };
     let stale = Stale { used: 2, spare: 3 };
+    let mode = Mode::Slow;
     let sum: u32 = orders.iter().map(|order| order.clone()).map(|order| order.id).sum();
-    sum + row.id + u32::from(stale.used)
+    sum + row.id + u32::from(stale.used) + u32::from(matches!(mode, Mode::Fast))
 }

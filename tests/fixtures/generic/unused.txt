@@ -2,3 +2,5 @@ src/lib.rs Wrapper Debug
 src/lib.rs Tag Debug
 src/lib.rs Tag Eq
 src/lib.rs Tag Hash
+src/lib.rs Step Clone
+src/lib.rs Plan Clone

@@ -1,5 +1,6 @@
 //! `Copy` is the hard one: when it is missing the compiler reports a moved or borrowed value,
-//! and some of those errors do not name the type.
+//! and some of those errors do not name the type. A missing `Clone` can be as quiet: a
+//! clone of a reference takes its place, and the error is about the reference.
 #![allow(dead_code)]
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -10,6 +11,21 @@ pub struct Flag(bool);
 
 #[derive(Clone, Copy)]
 pub struct Moved(u8);
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    depth: u8,
+    wide: bool,
+}
+
+/// Without `Settings: Clone`, `settings.clone()` copies the reference, and the error is a
+/// `&Settings` where a `Settings` belongs, without a word about `Clone`.
+pub fn deeper(settings: &Settings) -> Settings {
+    Settings {
+        depth: settings.depth + 1,
+        ..settings.clone()
+    }
+}
 
 pub fn uses() -> u8 {
     // Used after a move: needs `Moved: Copy`.

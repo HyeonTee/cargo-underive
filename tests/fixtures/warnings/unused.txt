@@ -1,4 +1,6 @@
 src/lib.rs Order Debug
 src/lib.rs Row Debug
+src/lib.rs Row Default
 src/lib.rs Shown Clone
 src/lib.rs Stale Clone
+src/lib.rs Mode Hash

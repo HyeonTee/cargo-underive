@@ -212,6 +212,9 @@ pub struct Scanned {
     /// `#[cfg_attr(..., path = "...")]` and a branch of `cfg_if!` or `cfg_select!`. One
     /// that another macro writes is not seen.
     pub platform_cfgs: Vec<(usize, String, Predicate)>,
+    /// Each type that has a type parameter with a default, as in `struct Plan<S = Step>`,
+    /// with the names of the types in its defaults. An error shows `Plan<Step>` as `Plan`.
+    pub defaults: Vec<(String, Vec<String>)>,
 }
 
 /// The types alone.
@@ -262,6 +265,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
         comments,
         stray,
         platform_cfgs: Vec::new(),
+        defaults: Vec::new(),
     };
     collector.visit_file(&file);
     for (line, asked) in &collector.comments {
@@ -276,6 +280,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
         types: collector.types,
         stray: collector.stray,
         platform_cfgs: collector.platform_cfgs,
+        defaults: collector.defaults,
     })
 }
 
@@ -381,6 +386,23 @@ struct Collector<'s> {
     comments: BTreeMap<usize, Option<Vec<String>>>,
     stray: Vec<(usize, String)>,
     platform_cfgs: Vec<(usize, String, Predicate)>,
+    defaults: Vec<(String, Vec<String>)>,
+}
+
+/// The names of the types in a type, as `Vec` and `Step` in `Vec<Step>`.
+fn names_in(ty: &syn::Type) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_path(&mut self, path: &'ast Path) {
+            if let Some(last) = path.segments.last() {
+                self.0.push(last.ident.to_string());
+            }
+            visit::visit_path(self, path);
+        }
+    }
+    let mut names = Names(Vec::new());
+    names.visit_type(ty);
+    names.0
 }
 
 /// Reads what is inside `cfg(...)`.
@@ -541,6 +563,18 @@ impl Collector<'_> {
             None => {}
         }
         found
+    }
+
+    /// Notes the defaults of the type parameters of a type.
+    fn add_defaults(&mut self, name: &syn::Ident, generics: &syn::Generics) {
+        let defaults: Vec<String> = generics
+            .type_params()
+            .filter_map(|param| param.default.as_ref())
+            .flat_map(|(_, default)| names_in(default))
+            .collect();
+        if !defaults.is_empty() {
+            self.defaults.push((name.to_string(), defaults));
+        }
     }
 
     fn attr_span(&self, attr: &Attribute) -> Range<usize> {
@@ -812,6 +846,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let inner: Vec<&[Attribute]> = field_attrs(&item.fields).collect();
+        self.add_defaults(&item.ident, &item.generics);
         self.add(&item.ident, &item.vis, &item.attrs, &inner);
         visit::visit_item_struct(self, item);
     }
@@ -822,6 +857,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             inner.push(&variant.attrs);
             inner.extend(field_attrs(&variant.fields));
         }
+        self.add_defaults(&item.ident, &item.generics);
         self.add(&item.ident, &item.vis, &item.attrs, &inner);
         visit::visit_item_enum(self, item);
     }
@@ -833,6 +869,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             .iter()
             .map(|f| f.attrs.as_slice())
             .collect();
+        self.add_defaults(&item.ident, &item.generics);
         self.add(&item.ident, &item.vis, &item.attrs, &inner);
         visit::visit_item_union(self, item);
     }
@@ -1167,6 +1204,26 @@ fn f() -> u8 {
                 not(Predicate::Pair("target_os".into(), "linux".into())),
                 flag("windows"),
             ])
+        );
+    }
+
+    #[test]
+    fn the_defaults_of_type_parameters_are_noted() {
+        let source = "\
+struct Plan<S = Step, const N: usize = 3> { steps: Vec<S> }
+enum Tree<'a, K = u32, V = Vec<model::Leaf<'a>>> { Node(K, V), End(&'a str) }
+#[derive(Clone)]
+struct Plain<T> { inner: T }
+struct None;
+";
+        let scanned = scan_file(source).unwrap();
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            scanned.defaults,
+            [
+                ("Plan".to_owned(), names(&["Step"])),
+                ("Tree".to_owned(), names(&["u32", "Vec", "Leaf"])),
+            ]
         );
     }
 

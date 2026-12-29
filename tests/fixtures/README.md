@@ -13,11 +13,11 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 |---|---|
 | `basic` | Uses through a method call, a bound, a formatting string and a collection |
 | `chains` | A derive used only because another derive needs it; a union |
-| `copy` | `Copy`, including an error that does not name the type |
+| `copy` | `Copy`, including an error that does not name the type; a `Clone` whose absence shows as a reference where the value belongs |
 | `helpers` | `#[default]` goes with `Default` |
 | `serde` | `Serialize`, `Deserialize` and `#[serde(...)]` on types and fields |
 | `same-name` | Two types with one name, told apart by the file the error shows (ADR-0002) |
-| `generic` | Type and lifetime parameters |
+| `generic` | Type and lifetime parameters, and a type parameter with a default, which an error leaves out |
 | `visibility` | A publishable crate: `pub` types are not candidates (ADR-0003) |
 | `workspace` | Three members, one publishable, with uses across crates |
 | `targets` | Uses only in unit tests, integration tests and examples |
@@ -27,6 +27,6 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `features` | Uses and types behind a feature that is off by default; a file that is only compiled with the feature (ADR-0006) |
 | `imports` | Imports left unused by a removed derive, in a crate where warnings are errors (ADR-0005). It compiles only with the lints capped |
 | `third-party` | A derive that is out of scope and what it needs |
-| `warnings` | Derives without which the crate compiles with a new warning: a clone of a reference, a field only a derive reads, a lint the crate turned on; a warning that was there before (ADR-0008) |
+| `warnings` | Derives without which the crate compiles with a new warning: a clone of a reference, a field only a derive reads, a variant only a derive builds, a lint the crate turned on; a warning that was there before (ADR-0008) |
 | `clippy` | Derives without which only clippy warns (a method that takes `self`, `Eq` next to `PartialEq`, an argument by value): unused here, and kept by a search with `--clippy` (ADR-0010) |
 | `doc-tests` | Derives that only a doc test uses; doc tests that are not run, ignored, or fail when they are not run (ADR-0007) |

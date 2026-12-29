@@ -348,7 +348,12 @@ fn run(args: &Args) -> Result<bool, String> {
                 }
             }
         };
-        solve::search(&candidates, &mut guarded, &mut on_round)
+        solve::search(
+            &candidates,
+            &workspace.defaults,
+            &mut guarded,
+            &mut on_round,
+        )
     };
     let found = match found {
         Ok(found) => found,

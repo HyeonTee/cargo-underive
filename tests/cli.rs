@@ -597,32 +597,33 @@ fn a_target_that_is_not_installed_is_an_error() {
 
 #[test]
 fn verbose_shows_the_errors_that_were_not_read() {
-    // Without `Clone`, `value.clone()` copies the reference, and the error is a mismatch
-    // in the return type that says nothing about `Clone`.
+    // A constant in a pattern needs a derived `PartialEq` on its type. The error names the
+    // type and not the trait, in words that are not read.
     let copy = Copy::of("basic", "verbose");
     let source = "\
 #![allow(dead_code)]
-#[derive(Clone)]
+#[derive(PartialEq, Eq)]
 pub struct Plain(u8);
 
-pub fn copies(all: &[Plain]) -> Vec<Plain> {
-    let mut out = Vec::new();
-    for value in all {
-        out.push(value.clone());
-    }
-    out
+const ONE: Plain = Plain(1);
+
+pub fn is_one(plain: &Plain) -> bool {
+    matches!(plain, &ONE)
 }
 ";
     std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
     let run = copy.underive(&["--allow-dirty", "--verbose"]);
-    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.code, 1, "{}", run.stderr);
     assert!(
-        run.stderr
-            .contains("put back on a guess\n    not read: E0308: mismatched types (src"),
+        run.stderr.contains(
+            "put back on a guess\n    not read: constant of non-structural type `Plain` in a \
+             pattern (src"
+        ),
         "{}",
         run.stderr
     );
-    assert!(run.stderr.contains("lib.rs:9)\n"), "{}", run.stderr);
+    assert!(run.stderr.contains("lib.rs:7)\n"), "{}", run.stderr);
+    assert!(run.stdout.contains("Plain  Eq\n"), "{}", run.stdout);
 
     let quiet = copy.underive(&["--allow-dirty"]);
     assert!(!quiet.stderr.contains("not read"), "{}", quiet.stderr);
@@ -726,21 +727,23 @@ fn a_derive_whose_removal_leaves_a_new_warning_is_kept_and_listed() {
         run.stdout,
         "\
 src/lib.rs:6   Order  Debug
-src/lib.rs:13  Row    Debug
-src/lib.rs:20  Shown  Clone
-src/lib.rs:27  Stale  Clone
+src/lib.rs:14  Row    Debug, Default
+src/lib.rs:21  Shown  Clone
+src/lib.rs:28  Stale  Clone
+src/lib.rs:36  Mode   Hash
 
-4 of 7 derives can be removed
+6 of 10 derives can be removed
 
-3 derives are kept because the compiler warns without them:
+4 derives are kept because the compiler warns without them:
 src/lib.rs:6   Order  Clone      call to `.clone()` on a reference in this situation does nothing
-src/lib.rs:13  Row    PartialEq  field `name` is never read
-src/lib.rs:20  Shown  Debug      type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+src/lib.rs:14  Row    PartialEq  field `name` is never read
+src/lib.rs:21  Shown  Debug      type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+src/lib.rs:36  Mode   Default    variant `Fast` is never constructed
 "
     );
     assert!(
         run.stderr
-            .contains("round 1: 7 derives removed, 3 new warnings, 3 derives put back"),
+            .contains("round 1: 10 derives removed, 4 new warnings, 4 derives put back"),
         "{}",
         run.stderr
     );

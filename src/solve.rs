@@ -65,13 +65,18 @@ pub struct Found {
 /// Finds the unused derives among `candidates`.
 ///
 /// The workspace must compile with nothing removed. `on_round` is called after each compile.
+///
+/// `defaults` has, for each type with defaulted type parameters, the types named in the
+/// defaults (`Workspace::defaults`).
 pub fn search(
     candidates: &[Candidate],
+    defaults: &BTreeMap<String, BTreeSet<String>>,
     build: &mut dyn Build,
     on_round: &mut dyn FnMut(&Round),
 ) -> Result<Found, BuildError> {
     let mut search = Search {
         candidates,
+        defaults,
         build,
         on_round,
         rounds: 0,
@@ -110,6 +115,7 @@ pub fn search(
 
 struct Search<'a> {
     candidates: &'a [Candidate],
+    defaults: &'a BTreeMap<String, BTreeSet<String>>,
     build: &'a mut dyn Build,
     on_round: &'a mut dyn FnMut(&Round),
     rounds: usize,
@@ -267,9 +273,48 @@ impl Search<'_> {
                     .collect();
                 let chosen = if in_file.is_empty() { matches } else { in_file };
                 named.extend(chosen.iter().map(|c| c.id));
+                if chosen.is_empty() {
+                    named.extend(self.behind_defaults(&need.type_name, tr, trying));
+                }
             }
         }
         named
+    }
+
+    /// The candidates in `trying` that an error about `type_name` can stand for when the
+    /// derive of the type itself is in place.
+    ///
+    /// For `struct Plan<S = Step>`, an error shows `Plan<Step>` as `Plan`. A derive on
+    /// `Plan` asks the same trait of `S`, so `Plan` is without `Debug` when `Step` is, and
+    /// the error then names `Plan` alone.
+    fn behind_defaults(
+        &self,
+        type_name: &str,
+        tr: Trait,
+        trying: &BTreeSet<DeriveId>,
+    ) -> BTreeSet<DeriveId> {
+        let mut behind = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::from([type_name]);
+        let mut next: Vec<&str> = vec![type_name];
+        while let Some(outer) = next.pop() {
+            for default in self.defaults.get(outer).into_iter().flatten() {
+                if !seen.insert(default) {
+                    continue;
+                }
+                let removed: Vec<DeriveId> = self
+                    .candidates
+                    .iter()
+                    .filter(|c| c.type_name == *default && c.tr == tr && trying.contains(&c.id))
+                    .map(|c| c.id)
+                    .collect();
+                // A default whose derive is in place can have defaults of its own.
+                if removed.is_empty() {
+                    next.push(default);
+                }
+                behind.extend(removed);
+            }
+        }
+        behind
     }
 }
 
@@ -383,7 +428,7 @@ mod tests {
             builds: Vec::new(),
         };
         let mut rounds = Vec::new();
-        let found = search(&candidates(count), &mut fake, &mut |r| {
+        let found = search(&candidates(count), &BTreeMap::new(), &mut fake, &mut |r| {
             rounds.push(r.clone())
         })
         .unwrap();
@@ -595,7 +640,7 @@ mod tests {
             },
             builds: Vec::new(),
         };
-        let found = search(&both, &mut fake, &mut |_| {}).unwrap();
+        let found = search(&both, &BTreeMap::new(), &mut fake, &mut |_| {}).unwrap();
         assert_eq!(found.unused, ids(&[]));
         assert_eq!(found.rounds, 1);
     }
@@ -624,7 +669,7 @@ mod tests {
             },
             builds: Vec::new(),
         };
-        let found = search(&two, &mut fake, &mut |_| {}).unwrap();
+        let found = search(&two, &BTreeMap::new(), &mut fake, &mut |_| {}).unwrap();
         assert_eq!(found.unused, ids(&[1]));
     }
 
@@ -646,7 +691,11 @@ mod tests {
                 let doc_tests = crate::configure::doc_tests(&baseline.checks).unwrap();
                 tree = tree.with_doc_tests(doc_tests, &candidates);
             }
-            search(&candidates, &mut tree, &mut |r| rounds.push(r.clone())).unwrap()
+            let defaults = &workspace.defaults;
+            search(&candidates, defaults, &mut tree, &mut |r| {
+                rounds.push(r.clone())
+            })
+            .unwrap()
         };
 
         let unused: BTreeSet<(String, String, String)> = candidates
@@ -702,7 +751,7 @@ mod tests {
         println!("{} candidates", candidates.len());
         let mut tree = Tree::new(&workspace, baseline.checks.clone());
         let mut last = std::time::Instant::now();
-        let found = search(&candidates, &mut tree, &mut |r| {
+        let found = search(&candidates, &workspace.defaults, &mut tree, &mut |r| {
             println!("{r:?} {:.1}s", last.elapsed().as_secs_f32());
             last = std::time::Instant::now();
         })

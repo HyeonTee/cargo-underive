@@ -83,6 +83,9 @@ pub struct Workspace {
     pub stray: Vec<(String, String)>,
     /// Every `#[cfg(...)]` in the source that asks something of the platform (ADR-0012).
     pub platform_code: Vec<Site>,
+    /// For each type that has type parameters with defaults, the names of the types in
+    /// them. The types of the workspace are told apart by name alone here.
+    pub defaults: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug)]
@@ -223,6 +226,7 @@ impl Workspace {
         let mut files = Vec::new();
         let mut skipped = Vec::new();
         let mut platform_code = Vec::new();
+        let mut defaults: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (path, (closed, manifest)) in found {
             let source = match std::fs::read_to_string(&path) {
                 Ok(source) => source,
@@ -241,6 +245,9 @@ impl Workspace {
             for (line, why) in scanned.stray {
                 let file = path.strip_prefix(&root).unwrap_or(&path);
                 stray.push((format!("{}:{line}", file.display()), why));
+            }
+            for (name, names) in scanned.defaults {
+                defaults.entry(name).or_default().extend(names);
             }
             for (line, written, predicate) in scanned.platform_cfgs {
                 platform_code.push(Site {
@@ -268,6 +275,7 @@ impl Workspace {
             settings,
             stray,
             platform_code,
+            defaults,
         })
     }
 

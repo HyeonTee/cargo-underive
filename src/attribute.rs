@@ -147,6 +147,11 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
         }
     }
 
+    // expected `Config`, found `&Config`
+    for name in cloned_references(diagnostic) {
+        found.insert((name.to_owned(), Trait::Clone));
+    }
+
     let mut needs = with_definitions(diagnostic, found);
     if diagnostic.level == "warning" {
         needs.extend(of_warning(diagnostic));
@@ -162,6 +167,37 @@ pub const IN_AN_IMPL_OF: &str = "in an impl of `";
 /// attribute: the name of the type that has the attribute and a backquote follow.
 pub const ON_A_DERIVE_OF: &str = "on a derive of `";
 
+/// The derives whose removal can leave a warning about dead code with this message.
+///
+/// ```text
+/// field `name` is never read            a derive that read the field is gone
+/// variant `Fast` is never constructed   a derive that built the variant is gone
+/// ```
+///
+/// `Clone` and `Debug` are never among them, since the compiler does not count them as a
+/// use, and neither are `Copy` and `Eq`, which have no code. `Ord` is left out as well: it
+/// would bring `Eq` back with it, and `PartialOrd` answers for the fields it reads.
+///
+/// Any other message stands for all of them. For a struct that is never constructed, the
+/// compilers do not agree on what counts as building it.
+fn behind_dead_code(message: &str) -> Vec<Trait> {
+    let reads = [
+        Trait::PartialEq,
+        Trait::PartialOrd,
+        Trait::Hash,
+        Trait::Serialize,
+    ];
+    let builds = [Trait::Default, Trait::Deserialize];
+    let of_variants = message.starts_with("variant") || message.starts_with("multiple variants");
+    if message.contains("never read") {
+        reads.to_vec()
+    } else if of_variants && message.contains("never constructed") {
+        builds.to_vec()
+    } else {
+        reads.into_iter().chain(builds).collect()
+    }
+}
+
 /// The needs of a warning that is about a type, and not about a use of it (ADR-0008).
 /// Such a warning shows the type by where it is:
 ///
@@ -172,8 +208,7 @@ pub const ON_A_DERIVE_OF: &str = "on a derive of `";
 /// ```
 ///
 /// The trait is the one the warning names. A warning about dead code names none: a derive
-/// that read the field or built the type is gone. That can be any but `Clone` and `Debug`,
-/// which the compiler does not count as a use, and `Copy` and `Eq`, which have no code.
+/// that read the field or built the type is gone ([`behind_dead_code`]).
 fn of_warning(diagnostic: &Diagnostic) -> Vec<Need> {
     // The lints of clippy that are about one derive (ADR-0010). The first two do not name
     // the type, which is then the one the search has added in a note.
@@ -246,16 +281,7 @@ fn of_warning(diagnostic: &Diagnostic) -> Vec<Need> {
         .filter_map(Trait::from_name)
         .collect();
     let traits: Vec<Trait> = if dead_code {
-        // `Ord` is left out with them: it would bring `Eq` back with it, and `PartialOrd`
-        // answers for the fields it reads.
-        vec![
-            Trait::PartialEq,
-            Trait::PartialOrd,
-            Trait::Hash,
-            Trait::Default,
-            Trait::Serialize,
-            Trait::Deserialize,
-        ]
+        behind_dead_code(&diagnostic.message)
     } else if named.is_empty() {
         Trait::ALL.to_vec()
     } else {
@@ -294,9 +320,6 @@ pub fn attribute_loosely(diagnostic: &Diagnostic) -> Vec<Need> {
             found.insert((name.to_owned(), tr));
         }
     }
-    for name in cloned_references(diagnostic) {
-        found.insert((name.to_owned(), Trait::Clone));
-    }
     with_definitions(diagnostic, found)
 }
 
@@ -304,7 +327,9 @@ pub fn attribute_loosely(diagnostic: &Diagnostic) -> Vec<Need> {
 /// `Vec<Order>`, found `Vec<&Order>`.
 ///
 /// `order.clone()` on a `&Order` copies the reference when `Order` is not `Clone`, and the
-/// error then shows up wherever the value is used, without a word about `Clone`.
+/// error then shows up wherever the value is used, without a word about `Clone`. Nothing
+/// else that a removed derive does puts a reference where the value was, so the type needs
+/// `Clone`.
 fn cloned_references(diagnostic: &Diagnostic) -> Vec<&str> {
     let mut names = Vec::new();
     if diagnostic.message != "mismatched types" {
@@ -475,24 +500,27 @@ mod tests {
     }
 
     #[test]
-    fn a_mismatch_by_a_reference_is_loosely_about_clone() {
+    fn a_mismatch_by_a_reference_is_about_clone() {
         // What `rounds.push(r.clone())` gives when `Round` is not `Clone`.
         let mut error = diagnostic("mismatched types");
         error.children.push(diagnostic(
             "expected struct `Vec<solve::Round>`\n   found struct `Vec<&solve::Round>`",
         ));
-        assert!(attribute(&error).is_empty());
-        let needs: Vec<_> = attribute_loosely(&error)
-            .into_iter()
-            .map(|n| (n.type_name, n.tr))
-            .collect();
-        assert_eq!(needs, [("Round".to_owned(), Trait::Clone)]);
+        assert_eq!(pairs(&attribute(&error)), [("Round", Trait::Clone)]);
+
+        // What `Config { name, ..self.clone() }` gives: the label alone has the types.
+        let mut update = diagnostic("mismatched types");
+        let mut on_the_call = span("/w/src/config.rs", None, "..self.clone()", "self.clone()");
+        on_the_call.label = Some("expected `Config`, found `&Config`".to_owned());
+        update.spans.push(on_the_call);
+        assert_eq!(pairs(&attribute(&update)), [("Config", Trait::Clone)]);
 
         // A mismatch that is not only about references says nothing.
         let mut other = diagnostic("mismatched types");
         other.children.push(diagnostic(
             "expected struct `Vec<Round>`\n   found struct `Vec<&Step>`",
         ));
+        assert!(attribute(&other).is_empty());
         assert!(attribute_loosely(&other).is_empty());
     }
 
@@ -665,10 +693,16 @@ mod tests {
                 .all(|n| n.defined_in == Some("/w/src/lib.rs".into()))
         );
         let traits: Vec<Trait> = needs.iter().map(|n| n.tr).collect();
-        assert!(traits.contains(&Trait::PartialEq) && traits.contains(&Trait::Serialize));
-        // The compiler does not count these two as a use of a field.
-        assert!(!traits.contains(&Trait::Clone) && !traits.contains(&Trait::Debug));
-        assert!(!traits.contains(&Trait::Copy) && !traits.contains(&Trait::Eq));
+        // The derives that read a field. One that builds the type does not.
+        assert_eq!(
+            traits,
+            [
+                Trait::PartialEq,
+                Trait::PartialOrd,
+                Trait::Hash,
+                Trait::Serialize
+            ]
+        );
 
         let mut never_built = warning("dead_code", "struct `Draft` is never constructed");
         never_built
@@ -676,7 +710,51 @@ mod tests {
             .push(span("/w/src/lib.rs", None, "struct Draft {", "Draft"));
         let needs = attribute(&never_built);
         assert!(needs.iter().all(|n| n.type_name == "Draft"));
+        // The compilers do not agree on what builds a struct, so it is any of them.
+        assert_eq!(needs.len(), 6);
         assert!(needs.iter().any(|n| n.tr == Trait::Default));
+        assert!(needs.iter().any(|n| n.tr == Trait::PartialEq));
+    }
+
+    #[test]
+    fn the_message_of_dead_code_says_which_derives_are_behind_it() {
+        let reads = [
+            Trait::PartialEq,
+            Trait::PartialOrd,
+            Trait::Hash,
+            Trait::Serialize,
+        ];
+        let builds = [Trait::Default, Trait::Deserialize];
+        for message in [
+            "field `name` is never read",
+            "fields `a` and `b` are never read",
+            "multiple fields are never read",
+        ] {
+            assert_eq!(behind_dead_code(message), reads, "{message}");
+        }
+        for message in [
+            "variant `Fast` is never constructed",
+            "variants `Fast` and `Slow` are never constructed",
+            "multiple variants are never constructed",
+        ] {
+            assert_eq!(behind_dead_code(message), builds, "{message}");
+        }
+        for message in [
+            "struct `Draft` is never constructed",
+            "function `helper` is never used",
+        ] {
+            assert_eq!(behind_dead_code(message).len(), 6, "{message}");
+        }
+        // The compiler does not count these as a use, or they have no code.
+        for tr in [
+            Trait::Clone,
+            Trait::Debug,
+            Trait::Copy,
+            Trait::Eq,
+            Trait::Ord,
+        ] {
+            assert!(!behind_dead_code("anything else").contains(&tr));
+        }
     }
 
     #[test]
