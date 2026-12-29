@@ -544,11 +544,15 @@ src/lib.rs:20  Shown  Debug      type does not implement `Debug`; consider addin
     );
     assert_eq!(copy.read("src/lib.rs"), before);
 
-    // After `--fix` the compiler says what it said before, and no more.
+    // After `--fix` the compiler says what it said before, and no more. The lines are read
+    // as text, so they are asked for without colour, whatever the environment asks for.
     let warnings = |copy: &Copy| {
         let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
             .current_dir(copy.path())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .args(["check", "--all-targets", "--message-format=short"])
+            .args(["--color", "never"])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
