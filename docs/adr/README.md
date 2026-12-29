@@ -35,3 +35,4 @@ The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
 | [0009](0009-choose-traits-and-keep-derives.md) | The traits to check are chosen per run, and a comment keeps a derive | Accepted |
 | [0010](0010-search-with-clippy.md) | A search can compile with clippy, and then clippy's warnings keep a derive too | Accepted |
 | [0011](0011-check-configurations-in-cargo-toml.md) | The check configurations of a workspace can be written in Cargo.toml | Accepted |
+| [0012](0012-say-when-code-is-compiled-for-no-checked-platform.md) | Say when code is compiled for no platform that is checked | Proposed |

@@ -34,7 +34,7 @@ What it finds in six command-line tools, at the commits named:
 | [tokei](https://github.com/XAMPPRocky/tokei) at `v15.0.0` | 31 | 22 | 6 |
 | [zoxide](https://github.com/ajeetdsouza/zoxide) at `v0.11.0` | 38 | 29 | 8 |
 
-After `--fix`, the tests of each project pass. The numbers are a count and not a verdict: most of these derives are `Debug`, `Eq` and `Copy`, which are often written on purpose, and the last column is the run without them (`--skip Debug,Eq,Copy`). Measured with Rust 1.101, and ripgrep with a nightly compiler, which one of its benchmarks needs.
+After `--fix`, the tests of each project pass. The numbers are a count and not a verdict: most of these derives are `Debug`, `Eq` and `Copy`, which are often written on purpose, and the last column is the run without them (`--skip Debug,Eq,Copy`). Measured with Rust 1.101, and ripgrep with a nightly compiler, which one of its benchmarks needs. The runs were on macOS alone: with a Windows target added, just has 43, since code for Windows uses one of the 44.
 
 ## Install
 
@@ -122,6 +122,16 @@ The source files are edited in place while it runs. Without `--fix` they are put
 A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 
 Code for another platform is not compiled, so a derive that only `#[cfg(windows)]` code uses is reported when you run it on Linux. If the workspace has such code, name the platforms: `cargo underive --target x86_64-pc-windows-msvc`. The target has to be installed (`rustup target add`).
+
+The run says when there is such code, and where:
+
+```text
+warning: 13 places are compiled for no platform that is checked, so a derive that only that code uses is reported as unused:
+    src/clean.rs:146  #[cfg(windows)]
+    tests/lib.rs:169  #[cfg(target_os = "linux")]
+    tests/lib.rs:216  #[cfg(target_family = "windows")]
+  name the platforms with `--target`, or as `targets` in the `underive` table of Cargo.toml
+```
 
 What a workspace needs can be written in `Cargo.toml`, so that nobody has to remember the flags:
 

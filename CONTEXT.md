@@ -53,6 +53,10 @@ _Avoid_: suppressed, ignored
 One way of compiling the workspace: a choice of features and the platform to compile for. A derive is unused only if it is unused in all of them. The default features and all features are compiled without being asked for; the command line and the `underive` table of `Cargo.toml` add more.
 _Avoid_: profile, build
 
+**Left out for the platform**:
+Said of code under a `#[cfg(...)]` that is false on the platform of every check configuration, whatever the features are. No compile answers for it, so the run warns that it is there.
+_Avoid_: dead code, disabled
+
 **In reach of the doc tests**:
 Said of a candidate on a type declared `pub` in a file of a library target. A doc test is a crate of its own, so these are the only derives it can use. The doc tests are compiled only when such a candidate is removed.
 _Avoid_: exported, visible

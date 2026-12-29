@@ -11,6 +11,8 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{AttrStyle, Attribute, Fields, Meta, Path, Token, Visibility};
 
+use crate::platform::Predicate;
+
 /// A trait whose derive cargo-underive handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trait {
@@ -205,6 +207,9 @@ pub struct Scanned {
     /// The keep comments that do nothing as they are written, each with its line and the
     /// reason, in the order of the lines.
     pub stray: Vec<(usize, String)>,
+    /// Each `#[cfg(...)]` that asks something of the platform, with its line and the
+    /// attribute as it is written (ADR-0012). One inside a macro is not seen.
+    pub platform_cfgs: Vec<(usize, String, Predicate)>,
 }
 
 /// The types alone.
@@ -254,6 +259,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
         conditions: vec![Condition::of(&file.attrs)],
         comments,
         stray,
+        platform_cfgs: Vec::new(),
     };
     collector.visit_file(&file);
     for (line, asked) in &collector.comments {
@@ -267,6 +273,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
     Ok(Scanned {
         types: collector.types,
         stray: collector.stray,
+        platform_cfgs: collector.platform_cfgs,
     })
 }
 
@@ -371,6 +378,44 @@ struct Collector<'s> {
     /// when it is a keep comment that no derive attribute has taken yet.
     comments: BTreeMap<usize, Option<Vec<String>>>,
     stray: Vec<(usize, String)>,
+    platform_cfgs: Vec<(usize, String, Predicate)>,
+}
+
+/// Reads what is inside `cfg(...)`.
+fn predicate(meta: &Meta) -> Predicate {
+    let parts = |list: &syn::MetaList| -> Option<Vec<Predicate>> {
+        let parts = list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .ok()?;
+        Some(parts.iter().map(predicate).collect())
+    };
+    match meta {
+        Meta::Path(path) => match path.get_ident() {
+            Some(name) => Predicate::Flag(name.to_string()),
+            None => Predicate::Other,
+        },
+        Meta::NameValue(pair) => match (pair.path.get_ident(), &pair.value) {
+            (
+                Some(name),
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(value),
+                    ..
+                }),
+            ) => Predicate::Pair(name.to_string(), value.value()),
+            _ => Predicate::Other,
+        },
+        Meta::List(list) if list.path.is_ident("all") => {
+            parts(list).map_or(Predicate::Other, Predicate::All)
+        }
+        Meta::List(list) if list.path.is_ident("any") => {
+            parts(list).map_or(Predicate::Other, Predicate::Any)
+        }
+        Meta::List(list) if list.path.is_ident("not") => match parts(list).as_deref() {
+            Some([part]) => Predicate::Not(Box::new(part.clone())),
+            _ => Predicate::Other,
+        },
+        Meta::List(_) => Predicate::Other,
+    }
 }
 
 impl Collector<'_> {
@@ -507,6 +552,20 @@ fn field_attrs(fields: &Fields) -> impl Iterator<Item = &[Attribute]> {
 }
 
 impl<'ast> Visit<'ast> for Collector<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if attr.path().is_ident("cfg")
+            && let Ok(meta) = attr.parse_args::<Meta>()
+        {
+            let predicate = predicate(&meta);
+            if predicate.names_a_platform() {
+                let written = self.offsets.source[self.attr_span(attr)].to_owned();
+                let line = attr.pound_token.span.start().line;
+                self.platform_cfgs.push((line, written, predicate));
+            }
+        }
+        visit::visit_attribute(self, attr);
+    }
+
     fn visit_item(&mut self, item: &'ast syn::Item) {
         use syn::Item;
         let attrs: &[Attribute] = match item {
@@ -694,6 +753,61 @@ fn f() {}
         assert!(
             stray[2].1.contains("not on a derive attribute"),
             "{stray:?}"
+        );
+    }
+
+    #[test]
+    fn a_cfg_on_the_platform_is_found_wherever_it_is_written() {
+        let source = "\
+#![cfg(not(target_arch = \"wasm32\"))]
+#[cfg(windows)]
+mod win;
+#[cfg(feature = \"std\")]
+fn with_std() {}
+#[cfg(test)]
+mod tests {}
+struct A {
+    #[cfg(all(unix, feature = \"std\"))]
+    fd: i32,
+}
+fn f() {
+    #[cfg(target_os = \"linux\")]
+    let x = 1;
+    match 1 {
+        #[cfg(any(windows, target_os = \"macos\"))]
+        1 => {}
+        _ => {}
+    }
+}
+macro_rules! m {
+    () => {
+        #[cfg(windows)]
+        fn hidden() {}
+    };
+}
+";
+        let scanned = scan_file(source).unwrap();
+        let found: Vec<(usize, &str)> = scanned
+            .platform_cfgs
+            .iter()
+            .map(|(line, written, _)| (*line, written.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, "#![cfg(not(target_arch = \"wasm32\"))]"),
+                (2, "#[cfg(windows)]"),
+                (9, "#[cfg(all(unix, feature = \"std\"))]"),
+                (13, "#[cfg(target_os = \"linux\")]"),
+                (16, "#[cfg(any(windows, target_os = \"macos\"))]"),
+            ]
+        );
+        assert_eq!(
+            scanned.platform_cfgs[2].2,
+            Predicate::All(vec![
+                Predicate::Flag("unix".into()),
+                Predicate::Pair("feature".into(), "std".into()),
+            ])
         );
     }
 

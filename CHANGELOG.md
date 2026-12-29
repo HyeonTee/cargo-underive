@@ -2,6 +2,10 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- A run warns when the source has code that is compiled for no platform that is checked, such as `#[cfg(windows)]` on Linux, and names the places. A derive that only such code uses is reported as unused, and nothing said so before. `--target`, or `targets` in `Cargo.toml`, adds the platform.
+
 ## 0.8.0 (2026-12-29)
 
 - The check configurations of a workspace can be written in `Cargo.toml`, as `targets`, `features` and `no-default-features` in `[workspace.metadata.underive]`, so that a run does not depend on someone remembering `--target`. The command line adds to the table.

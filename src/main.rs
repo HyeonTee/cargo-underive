@@ -5,6 +5,7 @@ mod check;
 mod configure;
 mod edit;
 mod imports;
+mod platform;
 mod report;
 mod scan;
 mod select;
@@ -223,6 +224,10 @@ fn run(args: &Args) -> Result<bool, String> {
     })?;
     for why in &baseline.left_out {
         eprintln!("warning: {why}");
+    }
+    let left_out = platform::left_out(&workspace, &baseline.checks, &baseline.seen.compiled);
+    if !left_out.is_empty() {
+        eprintln!("warning: {}", platform::warning(&left_out, &workspace.root));
     }
     let configurations: Vec<String> = baseline.checks.iter().map(Check::name).collect();
     if configurations.len() > 1 {

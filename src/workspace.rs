@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::attribute;
+use crate::platform::Site;
 use crate::select::Settings;
 
 use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome, Source};
@@ -80,6 +81,8 @@ pub struct Workspace {
     /// The keep comments that do nothing as they are written, and the `underive` tables
     /// that are not read: where, and why.
     pub stray: Vec<(String, String)>,
+    /// Every `#[cfg(...)]` in the source that asks something of the platform (ADR-0012).
+    pub platform_code: Vec<Site>,
 }
 
 #[derive(Debug)]
@@ -219,6 +222,7 @@ impl Workspace {
 
         let mut files = Vec::new();
         let mut skipped = Vec::new();
+        let mut platform_code = Vec::new();
         for (path, (closed, manifest)) in found {
             let source = match std::fs::read_to_string(&path) {
                 Ok(source) => source,
@@ -238,6 +242,14 @@ impl Workspace {
                 let file = path.strip_prefix(&root).unwrap_or(&path);
                 stray.push((format!("{}:{line}", file.display()), why));
             }
+            for (line, written, predicate) in scanned.platform_cfgs {
+                platform_code.push(Site {
+                    file: path.clone(),
+                    line,
+                    written,
+                    predicate,
+                });
+            }
             if !scanned.types.is_empty() {
                 files.push(SourceFile {
                     path,
@@ -255,6 +267,7 @@ impl Workspace {
             skipped,
             settings,
             stray,
+            platform_code,
         })
     }
 

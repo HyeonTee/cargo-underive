@@ -394,6 +394,60 @@ fn another_platform() -> Option<(&'static str, &'static str)> {
 }
 
 #[test]
+fn code_that_is_compiled_for_no_platform_that_is_checked_is_named() {
+    let (here, elsewhere) = if cfg!(windows) {
+        ("windows", "unix")
+    } else {
+        ("unix", "windows")
+    };
+    let copy = Copy::of("basic", "left-out");
+    let source = format!(
+        "#![allow(dead_code)]
+#[derive(Clone, Hash)]
+pub struct Plain(u8);
+
+#[cfg({elsewhere})]
+pub fn copy(plain: &Plain) -> Plain {{
+    plain.clone()
+}}
+
+#[cfg({here})]
+pub fn compiled() {{}}
+
+#[cfg(all(
+    {elsewhere},
+    feature = \"none\",
+))]
+pub fn not_with_any_feature() {{}}
+
+#[cfg(any({here}, feature = \"none\"))]
+pub fn here_at_least() {{}}
+
+#[cfg(test)]
+mod tests {{}}
+"
+    );
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+
+    // It is said also when the run is quiet: the report is wrong for that code.
+    let run = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(run.stdout.contains("Plain  Clone, Hash"), "{}", run.stdout);
+    let warning = format!(
+        "warning: 2 places are compiled for no platform that is checked, so a derive that \
+         only that code uses is reported as unused:\n    src/lib.rs:5  #[cfg({elsewhere})]\n    \
+         src/lib.rs:13  #[cfg(all({elsewhere}, feature = \"none\"))]\n  name the platforms with \
+         `--target`, or as `targets` in the `underive` table of Cargo.toml\n"
+    );
+    assert!(run.stderr.contains(&warning), "{}", run.stderr);
+
+    // Without such code nothing is said.
+    let plain = Copy::of("basic", "nothing-left-out");
+    let run = plain.underive(&["--allow-dirty"]);
+    assert!(!run.stderr.contains("for no platform"), "{}", run.stderr);
+}
+
+#[test]
 fn a_target_shows_the_uses_of_another_platform() {
     let Some((target, condition)) = another_platform() else {
         eprintln!("skipped: no second target is installed");
@@ -421,6 +475,7 @@ pub fn copy(plain: &Plain) -> Plain {{
         "{}",
         here.stdout
     );
+    assert!(here.stderr.contains("for no platform"), "{}", here.stderr);
 
     let both = copy.underive(&["--allow-dirty", "--target", target]);
     assert_eq!(both.code, 1, "{}", both.stderr);
@@ -433,6 +488,7 @@ pub fn copy(plain: &Plain) -> Plain {{
     );
     assert!(both.stdout.contains("Plain  Hash\n"), "{}", both.stdout);
     assert!(!both.stdout.contains("Clone"), "{}", both.stdout);
+    assert!(!both.stderr.contains("for no platform"), "{}", both.stderr);
 
     // The same from Cargo.toml, so that nobody has to remember the flag.
     let manifest = copy.read("Cargo.toml");

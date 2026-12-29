@@ -44,4 +44,4 @@ no-default-features = true
 
 ## Open questions
 
-- Whether to say so when the source has code for a platform that no configuration compiles.
+- Whether to say so when the source has code for a platform that no configuration compiles. Answered by ADR-0012: it does.
