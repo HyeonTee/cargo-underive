@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.9.1 (2026-12-29)
 
 - A field that is never read no longer keeps `Default` and `Deserialize`, which read nothing, and a variant that is never constructed no longer keeps `PartialEq`, `PartialOrd`, `Hash` and `Serialize`, which build nothing. They were listed as kept for a warning they have nothing to do with, and are now reported when nothing else uses them.
 - A type whose parameter has a default, as `struct Plan<S = Step>`, is shown as `Plan` in an error, and the 1.103 nightly names only it where 1.101 also names `Step`. Such an error is now read as being about `Step`, where it took a bisection: with that nightly, `just` is searched in 14 rounds where it was 44, with the same result.
