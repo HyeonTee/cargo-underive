@@ -21,10 +21,31 @@ src/config.rs:8  Settings  Clone
 run `cargo underive --fix` to remove them
 ```
 
+## On real projects
+
+What it finds in six command-line tools, at the commits named:
+
+| Project | Derives checked | Unused | Unused, leaving out `Debug`, `Eq` and `Copy` |
+|---|---:|---:|---:|
+| [fd](https://github.com/sharkdp/fd) at `d5e5384` | 74 | 36 | 2 |
+| [hyperfine](https://github.com/sharkdp/hyperfine) at `c516152` | 100 | 46 | 22 |
+| [just](https://github.com/casey/just) at `49b3ff4` | 433 | 44 | 28 |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) at `496a9db` | 517 | 158 | 31 |
+| [tokei](https://github.com/XAMPPRocky/tokei) at `v15.0.0` | 31 | 22 | 6 |
+| [zoxide](https://github.com/ajeetdsouza/zoxide) at `v0.11.0` | 38 | 29 | 8 |
+
+After `--fix`, the tests of each project pass. The numbers are a count and not a verdict: most of these derives are `Debug`, `Eq` and `Copy`, which are often written on purpose, and the last column is the run without them (`--skip Debug,Eq,Copy`). Measured with Rust 1.101, and ripgrep with a nightly compiler, which one of its benchmarks needs.
+
 ## Install
 
 ```text
 cargo install cargo-underive --locked
+```
+
+Or, with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), a prebuilt binary for Linux, macOS or Windows:
+
+```text
+cargo binstall cargo-underive
 ```
 
 It needs Rust 1.89 or later to build, and `git` on the path to run.
