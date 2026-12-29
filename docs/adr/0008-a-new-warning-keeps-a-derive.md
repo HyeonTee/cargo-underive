@@ -1,6 +1,6 @@
 # ADR-0008: A derive is used when the workspace compiles without it only with a new warning
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 
 ## Context

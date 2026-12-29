@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.5.0 (2026-12-29)
 
 - A derive is no longer reported as unused when the workspace compiles without it only with a warning it does not have now, so `--fix` no longer leaves new warnings behind. That happened with `.clone()` on a reference (the compiler warns that the call does nothing), with a field that only a derived `PartialEq`, `Hash` or `Serialize` reads (the field is never read), and with a lint the workspace turned on, such as `missing_debug_implementations`. Those derives are listed after the result with the warning, and in `kept_for_warnings` in the JSON. Only the compiler's own lints count, at the levels the workspace gives them; clippy is not run.
 - A derive that only a doc test uses is no longer reported as unused. `cargo check` does not compile doc tests, so `--fix` could leave a workspace whose `cargo test` fails: in a crate with `publish = false`, on a `pub` type of its library. The doc tests are now compiled, and not run, whenever such a derive is removed. That builds the libraries once before the search; a published library and a package of binaries are searched as before. If the doc tests do not compile as they are, the derives on the public types of libraries are left alone, with a warning.

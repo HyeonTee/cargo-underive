@@ -1,6 +1,6 @@
 # ADR-0007: Compile the doc tests when a derive they can use is removed, without running them
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-29
 
 ## Context
