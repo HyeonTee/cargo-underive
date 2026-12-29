@@ -91,7 +91,7 @@ jobs:
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
 
   binaries:
-    name: Binary for ${{ matrix.target }}
+    name: Binaries for ${{ matrix.name }}
     needs: github-release
     if: ${{ !cancelled() && needs.github-release.result == 'success' }}
     runs-on: ${{ matrix.os }}
@@ -104,16 +104,16 @@ jobs:
         include:
           # Linked against musl, so that the binary does not depend on the C library of
           # the machine it was built on. cargo-binstall takes it on a glibc system too.
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { name: Linux x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { name: Linux aarch64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          # Both on one machine: the macOS runners are the ones that are hard to get.
+          - { name: macOS, os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { name: Windows x86_64, os: windows-latest, targets: x86_64-pc-windows-msvc }
     defaults:
       run:
         shell: bash
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -121,20 +121,21 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-      - if: contains(matrix.target, 'musl')
+      - if: contains(matrix.targets, 'musl')
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
-      - run: rustup target add "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET"
       # The name and the directory inside are the ones cargo-binstall looks for when a
       # crate says nothing about its binaries, so the published crate needs no metadata.
-      - name: pack the binary
+      - name: build, pack and attach each binary
         run: |
-          name="cargo-underive-$TARGET-$TAG"
-          mkdir "$name"
-          binary="target/$TARGET/release/cargo-underive"
-          if [ -f "$binary.exe" ]; then binary="$binary.exe"; fi
-          cp "$binary" README.md LICENSE-APACHE LICENSE-MIT "$name/"
-          tar -czf "$name.tgz" "$name"
-          echo "ARCHIVE=$name.tgz" >> "$GITHUB_ENV"
-      - run: gh release upload "$TAG" "$ARCHIVE" --clobber
+          for target in $TARGETS; do
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            name="cargo-underive-$target-$TAG"
+            mkdir "$name"
+            binary="target/$target/release/cargo-underive"
+            if [ -f "$binary.exe" ]; then binary="$binary.exe"; fi
+            cp "$binary" README.md LICENSE-APACHE LICENSE-MIT "$name/"
+            tar -czf "$name.tgz" "$name"
+            gh release upload "$TAG" "$name.tgz" --clobber
+          done
 
