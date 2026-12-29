@@ -36,7 +36,7 @@ The one that was met is `wrong_self_convention`. clippy accepts a `to_*` or `as_
 - With `--clippy`, a workspace has the warnings of clippy after `--fix` that it had before, and no others. In `hoga`, `Copy` and `Clone` of the type above are kept, and 77 derives are reported where it was 79.
 - The search takes about as long as before when the new warnings are read: 33 seconds where it was 31 in `hoga`. A warning that is not read costs a bisection, which there was 25 rounds for 10. With the pedantic and the nursery lints on, a workspace of 213 candidates took 187 rounds while only the first lint was read, and 12 with all three.
 - A first run with clippy compiles the workspace's crates again, since cargo keeps the results of `cargo check` and `cargo clippy` apart.
-- The lines of the report say "the compiler warns" for a warning of clippy too.
+- With clippy, the report says "the compiler or clippy warns" above the derives that are kept. It does not say which of the two a warning is from.
 - The JSON says whether clippy was used, in `clippy`.
 - The table in `Cargo.toml` has a third key.
 

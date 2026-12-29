@@ -54,7 +54,10 @@ One way of compiling the workspace: a choice of features and the platform to com
 _Avoid_: profile, build
 
 **Left out for the platform**:
-Said of code under a `#[cfg(...)]` that is false on the platform of every check configuration, whatever the features are. No compile answers for it, so the run warns that it is there.
+Said of code under a `#[cfg(...)]` that is false on the platform of every check configuration, whatever the features are. No compile answers for it, so the run warns that it is there, unless it is compiled for a skipped target.
+
+**Skipped target**:
+A platform whose code is left out on purpose. It is not compiled for and need not be installed; naming it only ends the warning about its code.
 _Avoid_: dead code, disabled
 
 **In reach of the doc tests**:

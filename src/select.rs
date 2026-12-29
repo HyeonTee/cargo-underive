@@ -15,6 +15,7 @@ use crate::scan::Trait;
 /// targets = ["x86_64-pc-windows-msvc"]
 /// features = [["tls", "json"]]
 /// no-default-features = true
+/// skip-targets = ["x86_64-unknown-freebsd"]
 /// ```
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -36,6 +37,10 @@ pub struct Settings {
     /// The platforms to compile for as well, as `--target` adds.
     #[serde(default)]
     pub targets: Vec<String>,
+    /// The platforms whose code is left out on purpose, as `--skip-target` adds
+    /// (ADR-0012).
+    #[serde(default)]
+    pub skip_targets: Vec<String>,
 }
 
 /// The traits whose derives are candidates.

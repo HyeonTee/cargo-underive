@@ -336,7 +336,7 @@ fn json_is_the_only_thing_on_standard_output() {
     let json = lines[0];
     assert!(
         json.starts_with(
-            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"rounds":"#
+            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"left_out_for_platform":[],"rounds":"#
         ),
         "{json}"
     );
@@ -400,6 +400,8 @@ fn code_that_is_compiled_for_no_platform_that_is_checked_is_named() {
     } else {
         ("unix", "windows")
     };
+    // What a run says, with the paths as they are written on Unix.
+    let said = |run: &Run| run.stderr.replace('\\', "/");
     let copy = Copy::of("basic", "left-out");
     let source = format!(
         "#![allow(dead_code)]
@@ -436,10 +438,78 @@ mod tests {{}}
     let warning = format!(
         "warning: 2 places are compiled for no platform that is checked, so a derive that \
          only that code uses is reported as unused:\n    src/lib.rs:5  #[cfg({elsewhere})]\n    \
-         src/lib.rs:13  #[cfg(all({elsewhere}, feature = \"none\"))]\n  name the platforms with \
-         `--target`, or as `targets` in the `underive` table of Cargo.toml\n"
+         src/lib.rs:13  #[cfg(all({elsewhere}, feature = \"none\"))]\n  to check that code, \
+         name a target with `--target` or as `targets` in the `underive` table of \
+         Cargo.toml;\n  to leave it out on purpose, name one with `--skip-target` or as \
+         `skip-targets` there\n"
     );
-    assert!(run.stderr.contains(&warning), "{}", run.stderr);
+    assert!(said(&run).contains(&warning), "{}", run.stderr);
+
+    // The JSON has the places. The helper that runs it turns each `\` into a `/`.
+    let json = copy.underive(&["--allow-dirty", "--json"]);
+    let places = format!(
+        r##""left_out_for_platform":[{{"condition":"#[cfg({elsewhere})]","file":"src/lib.rs","line":5}},{{"condition":"#[cfg(all({elsewhere}, feature = /"none/"))]","file":"src/lib.rs","line":13}}]"##
+    );
+    assert!(json.stdout.contains(&places), "{}", json.stdout);
+
+    // A target that is skipped says that its code is left out on purpose. It need not be
+    // installed.
+    let skipped = if cfg!(windows) {
+        "x86_64-unknown-freebsd"
+    } else {
+        "aarch64-pc-windows-msvc"
+    };
+    let run = copy.underive(&["--allow-dirty", "--skip-target", skipped]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(!run.stderr.contains("warning"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("2 places are compiled only for a target that is skipped\n"),
+        "{}",
+        run.stderr
+    );
+    // The report is the same: nothing more is compiled.
+    assert!(run.stdout.contains("Plain  Clone, Hash"), "{}", run.stdout);
+    let json = copy.underive(&["--allow-dirty", "--json", "--skip-target", skipped]);
+    assert!(
+        json.stdout.contains(r#""left_out_for_platform":[]"#),
+        "{}",
+        json.stdout
+    );
+    // A target that does not have the code changes nothing.
+    let other = if cfg!(windows) {
+        "x86_64-pc-windows-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let run = copy.underive(&["--allow-dirty", "--skip-target", other]);
+    assert!(said(&run).contains(&warning), "{}", run.stderr);
+    // One that the compiler does not know is an error.
+    let run = copy.underive(&["--allow-dirty", "--skip-target", "no-such-target"]);
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("error: the compiler does not know the target `no-such-target` to skip"),
+        "{}",
+        run.stderr
+    );
+
+    // The same from Cargo.toml.
+    let manifest = copy.read("Cargo.toml");
+    let table = format!("[package.metadata.underive]\nskip-targets = [\"{skipped}\"]\n");
+    std::fs::write(
+        copy.path().join("Cargo.toml"),
+        format!("{manifest}\n{table}"),
+    )
+    .unwrap();
+    let run = copy.underive(&["--allow-dirty"]);
+    assert!(!run.stderr.contains("warning"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("2 places are compiled only for a target that is skipped\n"),
+        "{}",
+        run.stderr
+    );
 
     // Without such code nothing is said.
     let plain = Copy::of("basic", "nothing-left-out");
@@ -822,7 +892,7 @@ fn cargo_toml_chooses_the_traits_and_the_command_line_takes_its_place() {
         (
             "skp = [\"Debug\"]",
             "unknown field `skp`, expected one of `skip`, `only`, `clippy`, `features`, \
-             `no-default-features`, `targets`",
+             `no-default-features`, `targets`, `skip-targets`",
         ),
         (
             "skip = [\"Debgu\"]",
@@ -974,7 +1044,7 @@ src/lib.rs:17  Label  Clone
 
 1 of 8 derives can be removed
 
-5 derives are kept because the compiler warns without them:
+5 derives are kept because the compiler or clippy warns without them:
 src/lib.rs:7   Px    Clone, Copy  "
             ),
             "{}\n{}",

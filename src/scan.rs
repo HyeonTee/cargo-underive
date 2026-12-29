@@ -207,8 +207,10 @@ pub struct Scanned {
     /// The keep comments that do nothing as they are written, each with its line and the
     /// reason, in the order of the lines.
     pub stray: Vec<(usize, String)>,
-    /// Each `#[cfg(...)]` that asks something of the platform, with its line and the
-    /// attribute as it is written (ADR-0012). One inside a macro is not seen.
+    /// Each condition that asks something of the platform and leaves code out where it
+    /// is false, with its line and as it is written (ADR-0012): a `#[cfg(...)]`, a
+    /// `#[cfg_attr(..., path = "...")]` and a branch of `cfg_if!` or `cfg_select!`. One
+    /// that another macro writes is not seen.
     pub platform_cfgs: Vec<(usize, String, Predicate)>,
 }
 
@@ -551,19 +553,230 @@ fn field_attrs(fields: &Fields) -> impl Iterator<Item = &[Attribute]> {
     fields.iter().map(|f| f.attrs.as_slice())
 }
 
-impl<'ast> Visit<'ast> for Collector<'_> {
-    fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        if attr.path().is_ident("cfg")
-            && let Ok(meta) = attr.parse_args::<Meta>()
-        {
-            let predicate = predicate(&meta);
-            if predicate.names_a_platform() {
-                let written = self.offsets.source[self.attr_span(attr)].to_owned();
-                let line = attr.pound_token.span.start().line;
-                self.platform_cfgs.push((line, written, predicate));
+/// A later branch is compiled where none of the conditions before it holds.
+fn none_of(before: &[Predicate]) -> Vec<Predicate> {
+    let not = |condition: &Predicate| Predicate::Not(Box::new(condition.clone()));
+    before.iter().map(not).collect()
+}
+
+/// The conditions on the platform in a file (ADR-0012).
+struct PlatformCfgs<'a, 's> {
+    offsets: &'a Offsets<'s>,
+    found: &'a mut Vec<(usize, String, Predicate)>,
+}
+
+/// How the `else` of a `cfg_if!` is shown, which has no condition of its own.
+pub const CFG_IF_ELSE: &str = "the `else` of a `cfg_if!`";
+
+impl PlatformCfgs<'_, '_> {
+    fn add(&mut self, line: usize, written: String, predicate: Predicate) {
+        if predicate.names_a_platform() {
+            self.found.push((line, written, predicate));
+        }
+    }
+
+    /// `#[cfg(windows)]`, and `#[cfg_attr(windows, path = "windows.rs")]`, which names the
+    /// file of a module. Any other `cfg_attr` leaves no code out.
+    fn attribute(&mut self, attr: &Attribute) {
+        let condition = if attr.path().is_ident("cfg") {
+            attr.parse_args::<Meta>().ok()
+        } else if attr.path().is_ident("cfg_attr") {
+            attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()
+                .filter(|parts| {
+                    parts
+                        .iter()
+                        .skip(1)
+                        .any(|part| part.path().is_ident("path"))
+                })
+                .and_then(|parts| parts.into_iter().next())
+        } else {
+            None
+        };
+        if let Some(condition) = condition {
+            let span = self
+                .offsets
+                .between(attr.pound_token.span, attr.bracket_token.span.close());
+            let written = self.offsets.source[span].to_owned();
+            let line = attr.pound_token.span.start().line;
+            self.add(line, written, predicate(&condition));
+        }
+    }
+
+    /// The branches of `cfg_if! { if #[cfg(a)] { ... } else if #[cfg(b)] { ... } else { ... } }`.
+    /// A branch is compiled where its condition holds and none before it does.
+    fn cfg_if(&mut self, mac: &syn::Macro) {
+        use proc_macro2::{Delimiter, TokenTree};
+        if mac.path.segments.last().is_none_or(|s| s.ident != "cfg_if") {
+            return;
+        }
+        let mut tokens = mac.tokens.clone().into_iter().peekable();
+        let mut before: Vec<Predicate> = Vec::new();
+        loop {
+            let (Some(TokenTree::Ident(word)), Some(TokenTree::Punct(pound))) =
+                (tokens.next(), tokens.next())
+            else {
+                return;
+            };
+            let (Some(TokenTree::Group(attr)), Some(TokenTree::Group(block))) =
+                (tokens.next(), tokens.next())
+            else {
+                return;
+            };
+            if word != "if" || pound.as_char() != '#' || attr.delimiter() != Delimiter::Bracket {
+                return;
+            }
+            let Ok(Meta::List(cfg)) = syn::parse2::<Meta>(attr.stream()) else {
+                return;
+            };
+            let Ok(condition) = cfg.parse_args::<Meta>() else {
+                return;
+            };
+            if !cfg.path.is_ident("cfg") {
+                return;
+            }
+            let condition = predicate(&condition);
+            let mut branch = none_of(&before);
+            branch.push(condition.clone());
+            let span = self.offsets.between(pound.span(), attr.span_close());
+            let written = self.offsets.source[span].to_owned();
+            self.add(pound.span().start().line, written, Predicate::All(branch));
+            self.inside(block.stream());
+            before.push(condition);
+
+            let Some(TokenTree::Ident(word)) = tokens.next() else {
+                return;
+            };
+            if word != "else" {
+                return;
+            }
+            if let Some(TokenTree::Group(block)) = tokens.peek() {
+                let line = word.span().start().line;
+                self.add(
+                    line,
+                    CFG_IF_ELSE.to_owned(),
+                    Predicate::All(none_of(&before)),
+                );
+                self.inside(block.stream());
+                return;
             }
         }
+    }
+
+    /// The arms of `cfg_select! { unix => { ... } windows => 2, _ => { ... } }`, which the
+    /// standard library has in place of `cfg_if!`. An arm is compiled where its condition
+    /// holds and none before it does, and `_` is what is left.
+    fn cfg_select(&mut self, mac: &syn::Macro) {
+        use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+        if mac
+            .path
+            .segments
+            .last()
+            .is_none_or(|s| s.ident != "cfg_select")
+        {
+            return;
+        }
+        let is = |token: Option<&TokenTree>, c: char| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == c);
+        let mut tokens = mac.tokens.clone().into_iter().peekable();
+        let mut before: Vec<Predicate> = Vec::new();
+        while tokens.peek().is_some() {
+            // The condition is what stands before `=>`.
+            let mut condition = TokenStream::new();
+            let mut ends: Option<(Span, Span)> = None;
+            loop {
+                match tokens.next() {
+                    None => return,
+                    Some(TokenTree::Punct(punct))
+                        if punct.as_char() == '='
+                            && punct.spacing() == Spacing::Joint
+                            && is(tokens.peek(), '>') =>
+                    {
+                        tokens.next();
+                        break;
+                    }
+                    Some(token) => {
+                        let first = ends.map_or(token.span(), |(first, _)| first);
+                        ends = Some((first, token.span()));
+                        condition.extend([token]);
+                    }
+                }
+            }
+            let Some((first, last)) = ends else {
+                return;
+            };
+            let written = &self.offsets.source[self.offsets.between(first, last)];
+            let own = (written != "_").then(|| {
+                syn::parse2::<Meta>(condition).map_or(Predicate::Other, |meta| predicate(&meta))
+            });
+            let mut arm = none_of(&before);
+            arm.extend(own.clone());
+            let written = format!("cfg_select! {{ {written} => ... }}");
+            self.add(first.start().line, written, Predicate::All(arm));
+            // The arm is a block, or an expression that ends with a comma.
+            match tokens.next() {
+                Some(TokenTree::Group(block)) if block.delimiter() == Delimiter::Brace => {
+                    self.inside(block.stream());
+                    if is(tokens.peek(), ',') {
+                        tokens.next();
+                    }
+                }
+                Some(token) => {
+                    let mut token = Some(token);
+                    while token.is_some() && !is(token.as_ref(), ',') {
+                        token = tokens.next();
+                    }
+                }
+                None => return,
+            }
+            match own {
+                Some(own) => before.push(own),
+                None => return,
+            }
+        }
+    }
+
+    /// What a branch of `cfg_if!` holds: items or statements, with conditions of their own.
+    fn inside(&mut self, branch: proc_macro2::TokenStream) {
+        use syn::parse::Parser;
+        if let Ok(statements) = syn::Block::parse_within.parse2(branch) {
+            for statement in &statements {
+                self.visit_stmt(statement);
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for PlatformCfgs<'_, '_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        self.attribute(attr);
         visit::visit_attribute(self, attr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.cfg_if(mac);
+        self.cfg_select(mac);
+        visit::visit_macro(self, mac);
+    }
+}
+
+impl<'ast> Visit<'ast> for Collector<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        let mut cfgs = PlatformCfgs {
+            offsets: &self.offsets,
+            found: &mut self.platform_cfgs,
+        };
+        cfgs.attribute(attr);
+        visit::visit_attribute(self, attr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let mut cfgs = PlatformCfgs {
+            offsets: &self.offsets,
+            found: &mut self.platform_cfgs,
+        };
+        cfgs.cfg_if(mac);
+        cfgs.cfg_select(mac);
+        visit::visit_macro(self, mac);
     }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
@@ -807,6 +1020,152 @@ macro_rules! m {
             Predicate::All(vec![
                 Predicate::Flag("unix".into()),
                 Predicate::Pair("feature".into(), "std".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_cfg_attr_leaves_code_out_only_when_it_names_a_file() {
+        let source = "\
+#[cfg_attr(windows, path = \"windows.rs\")]
+#[cfg_attr(unix, path = \"unix.rs\")]
+mod sys;
+#[cfg_attr(windows, derive(Clone))]
+#[cfg_attr(target_os = \"linux\", allow(dead_code))]
+struct A;
+#[cfg_attr(feature = \"std\", path = \"std.rs\")]
+mod io;
+";
+        let scanned = scan_file(source).unwrap();
+        let found: Vec<(usize, &str)> = scanned
+            .platform_cfgs
+            .iter()
+            .map(|(line, written, _)| (*line, written.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, "#[cfg_attr(windows, path = \"windows.rs\")]"),
+                (2, "#[cfg_attr(unix, path = \"unix.rs\")]"),
+            ]
+        );
+        assert_eq!(
+            scanned.platform_cfgs[0].2,
+            Predicate::Flag("windows".into())
+        );
+    }
+
+    #[test]
+    fn the_branches_of_cfg_if_are_conditions_too() {
+        let flag = |name: &str| Predicate::Flag(name.to_owned());
+        let not = |condition: Predicate| Predicate::Not(Box::new(condition));
+        let source = "\
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        mod unix;
+    } else if #[cfg(windows)] {
+        #[cfg(target_arch = \"x86_64\")]
+        mod windows;
+    } else {
+        mod other;
+    }
+}
+fn f() {
+    cfg_if! {
+        if #[cfg(feature = \"std\")] {
+            let x = 1;
+        } else {
+            let x = 2;
+        }
+    }
+    cfg_if! { if #[cfg(target_os = \"linux\")] { let y = 1; } }
+    other_macro! { if #[cfg(windows)] { } }
+}
+";
+        let scanned = scan_file(source).unwrap();
+        let found: Vec<(usize, &str)> = scanned
+            .platform_cfgs
+            .iter()
+            .map(|(line, written, _)| (*line, written.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (2, "#[cfg(unix)]"),
+                (4, "#[cfg(windows)]"),
+                (5, "#[cfg(target_arch = \"x86_64\")]"),
+                (7, CFG_IF_ELSE),
+                (19, "#[cfg(target_os = \"linux\")]"),
+            ]
+        );
+        let conditions: Vec<&Predicate> = scanned.platform_cfgs.iter().map(|c| &c.2).collect();
+        assert_eq!(conditions[0], &Predicate::All(vec![flag("unix")]));
+        // A later branch is compiled where none before it is.
+        assert_eq!(
+            conditions[1],
+            &Predicate::All(vec![not(flag("unix")), flag("windows")])
+        );
+        assert_eq!(
+            conditions[3],
+            &Predicate::All(vec![not(flag("unix")), not(flag("windows"))])
+        );
+    }
+
+    #[test]
+    fn the_arms_of_cfg_select_are_conditions_too() {
+        let flag = |name: &str| Predicate::Flag(name.to_owned());
+        let not = |condition: Predicate| Predicate::Not(Box::new(condition));
+        let source = "\
+cfg_select! {
+    unix => { mod unix; }
+    all(windows, target_pointer_width = \"64\") => {
+        #[cfg(target_env = \"msvc\")]
+        mod win64;
+    }
+    _ => { mod other; }
+}
+fn f() -> u8 {
+    let a = std::cfg_select! { target_os = \"linux\" => 1, windows => { 2 } _ => 3 };
+    let b = cfg_select! { feature = \"std\" => 1, _ => 2 };
+    a + b
+}
+";
+        let scanned = scan_file(source).unwrap();
+        let found: Vec<(usize, &str)> = scanned
+            .platform_cfgs
+            .iter()
+            .map(|(line, written, _)| (*line, written.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (2, "cfg_select! { unix => ... }"),
+                (
+                    3,
+                    "cfg_select! { all(windows, target_pointer_width = \"64\") => ... }"
+                ),
+                (4, "#[cfg(target_env = \"msvc\")]"),
+                (7, "cfg_select! { _ => ... }"),
+                (10, "cfg_select! { target_os = \"linux\" => ... }"),
+                (10, "cfg_select! { windows => ... }"),
+                (10, "cfg_select! { _ => ... }"),
+            ]
+        );
+        let conditions: Vec<&Predicate> = scanned.platform_cfgs.iter().map(|c| &c.2).collect();
+        assert_eq!(conditions[0], &Predicate::All(vec![flag("unix")]));
+        let win64 = Predicate::All(vec![
+            flag("windows"),
+            Predicate::Pair("target_pointer_width".into(), "64".into()),
+        ]);
+        assert_eq!(
+            conditions[3],
+            &Predicate::All(vec![not(flag("unix")), not(win64)])
+        );
+        assert_eq!(
+            conditions[5],
+            &Predicate::All(vec![
+                not(Predicate::Pair("target_os".into(), "linux".into())),
+                flag("windows"),
             ])
         );
     }

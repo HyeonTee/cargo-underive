@@ -10,6 +10,9 @@ name: Release
 #
 # Run by hand with a tag, it publishes nothing to crates.io: it makes the GitHub release of
 # that tag and its binaries, for a version that was published before or whose binaries failed.
+#
+# GitHub sometimes gives a job no runner, most often a macOS one, and cancels the job after
+# a while. The workflow then starts itself again for the tag, as a run by hand does.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -18,6 +21,11 @@ on:
       tag:
         description: An existing version tag, such as v0.5.0
         required: true
+        type: string
+      attempt:
+        description: Leave as it is; the workflow counts with it when it starts itself again
+        required: false
+        default: "1"
         type: string
 
 permissions:
@@ -139,3 +147,30 @@ jobs:
             gh release upload "$TAG" "$name.tgz" --clobber
           done
 
+  again:
+    name: Start again when a job got no runner
+    needs: binaries
+    # Not when the run was cancelled by a person, and not when no binary was tried.
+    if: ${{ !cancelled() && needs.binaries.result != 'success' && needs.binaries.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # reads the jobs of this run and starts the workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ATTEMPT: ${{ inputs.attempt || '1' }}
+    steps:
+      # A job that failed is not tried again: it would fail the same way. Three runs at most.
+      - name: start the workflow again if a job for the binaries was cancelled
+        run: |
+          [[ "$ATTEMPT" =~ ^[12]$ ]] || { echo "attempt $ATTEMPT: not starting again"; exit 0; }
+          cancelled="$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --jq '
+            [.jobs[] | select(.name | startswith("Binaries for ")) | select(.conclusion == "cancelled")] | length
+          ')"
+          if [ "$cancelled" = 0 ]; then
+            echo "no job was cancelled, so there is nothing to try again"
+            exit 0
+          fi
+          echo "$cancelled cancelled; starting attempt $((ATTEMPT + 1)) for $TAG"
+          gh workflow run release.yml -f tag="$TAG" -f attempt="$((ATTEMPT + 1))"

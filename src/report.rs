@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::platform::{self, Site};
 use crate::workspace::Candidate;
 
 /// One line per derive attribute that has an unused derive, in the order given:
@@ -46,8 +47,8 @@ pub fn list(unused: &[&Candidate], base: &Path) -> String {
 /// src/table.rs:5  Table  PartialEq  field `loaded` is never read
 /// ```
 ///
-/// Nothing when there are none.
-pub fn kept(kept: &[(&Candidate, &str)], base: &Path) -> String {
+/// Nothing when there are none. With clippy, the line says "the compiler or clippy warns".
+pub fn kept(kept: &[(&Candidate, &str)], base: &Path, clippy: bool) -> String {
     if kept.is_empty() {
         return String::new();
     }
@@ -79,11 +80,16 @@ pub fn kept(kept: &[(&Candidate, &str)], base: &Path) -> String {
     let place_width = width(|row| row.0.chars().count());
     let name_width = width(|row| row.1.chars().count());
     let traits_width = width(|row| row.2.chars().count());
+    let who = if clippy {
+        "the compiler or clippy"
+    } else {
+        "the compiler"
+    };
     let mut out = if kept.len() == 1 {
-        "1 derive is kept because the compiler warns without it:\n".to_owned()
+        format!("1 derive is kept because {who} warns without it:\n")
     } else {
         format!(
-            "{} derives are kept because the compiler warns without them:\n",
+            "{} derives are kept because {who} warns without them:\n",
             kept.len()
         )
     };
@@ -123,6 +129,8 @@ pub struct Result<'a> {
     /// The derives that stay because the compiler warns without them, each with the
     /// warning (ADR-0008).
     pub kept_for_warnings: Vec<(&'a Candidate, &'a str)>,
+    /// The places that are compiled for no platform that was checked (ADR-0012).
+    pub left_out_for_platform: Vec<&'a Site>,
 }
 
 /// The result as one JSON object. The files are relative to the workspace root, with `/`
@@ -161,6 +169,21 @@ pub fn json(result: &Result) -> String {
             })
         })
         .collect();
+    let left_out_for_platform: Vec<serde_json::Value> = result
+        .left_out_for_platform
+        .iter()
+        .map(|site| {
+            let path = site
+                .file
+                .strip_prefix(result.workspace_root)
+                .unwrap_or(&site.file);
+            serde_json::json!({
+                "file": path.to_string_lossy().replace('\\', "/"),
+                "line": site.line,
+                "condition": platform::on_one_line(&site.written),
+            })
+        })
+        .collect();
     serde_json::json!({
         "workspace_root": result.workspace_root.to_string_lossy(),
         "configurations": result.configurations,
@@ -172,6 +195,7 @@ pub fn json(result: &Result) -> String {
         "imports_removed": result.imports_removed,
         "unused": unused,
         "kept_for_warnings": kept_for_warnings,
+        "left_out_for_platform": left_out_for_platform,
     })
     .to_string()
 }
@@ -247,6 +271,12 @@ crates/a/src/lib.rs:8  주문      Clone
             candidate("/w/src/model.rs", 12, "Order", Trait::PartialOrd),
         ];
         let configurations = ["default features".to_owned(), "all features".to_owned()];
+        let site = Site {
+            file: "/w/src/sys.rs".into(),
+            line: 4,
+            written: "#[cfg(all(\n    windows,\n    feature = \"tls\",\n))]".to_owned(),
+            predicate: platform::Predicate::Other,
+        };
         let result = Result {
             workspace_root: Path::new("/w"),
             configurations: &configurations,
@@ -258,6 +288,7 @@ crates/a/src/lib.rs:8  주문      Clone
             imports_removed: 0,
             unused: all.iter().take(1).collect(),
             kept_for_warnings: vec![(&all[1], "field `id` is never read")],
+            left_out_for_platform: vec![&site],
         };
         let value: serde_json::Value = serde_json::from_str(&json(&result)).unwrap();
         assert_eq!(
@@ -280,6 +311,12 @@ crates/a/src/lib.rs:8  주문      Clone
                         "trait": "PartialOrd", "warning": "field `id` is never read",
                     },
                 ],
+                "left_out_for_platform": [
+                    {
+                        "file": "src/sys.rs", "line": 4,
+                        "condition": "#[cfg(all(windows, feature = \"tls\"))]",
+                    },
+                ],
             })
         );
         assert!(!json(&result).contains('\n'));
@@ -292,11 +329,12 @@ crates/a/src/lib.rs:8  주문      Clone
             candidate("/w/src/model.rs", 12, "Order", Trait::Hash),
             candidate("/w/src/api.rs", 3, "Shown", Trait::Debug),
         ];
-        assert_eq!(kept(&[], Path::new("/w")), "");
+        assert_eq!(kept(&[], Path::new("/w"), false), "");
         assert_eq!(
             kept(
                 &[(&all[2], "type does not implement `Debug`")],
-                Path::new("/w")
+                Path::new("/w"),
+                false
             ),
             "\
 1 derive is kept because the compiler warns without it:
@@ -309,12 +347,20 @@ src/api.rs:3  Shown  Debug  type does not implement `Debug`
             (&all[2], "type does not implement `Debug`"),
         ];
         assert_eq!(
-            kept(&rows, Path::new("/w")),
+            kept(&rows, Path::new("/w"), false),
             "\
 3 derives are kept because the compiler warns without them:
 src/model.rs:12  Order  PartialEq, Hash  field `id` is never read
 src/api.rs:3     Shown  Debug            type does not implement `Debug`
 "
+        );
+        // With clippy, the warning can be one of clippy.
+        assert!(kept(&rows, Path::new("/w"), true).starts_with(
+            "3 derives are kept because the compiler or clippy warns without them:\n"
+        ));
+        assert!(
+            kept(&rows[..1], Path::new("/w"), true)
+                .starts_with("1 derive is kept because the compiler or clippy warns without it:\n")
         );
     }
 

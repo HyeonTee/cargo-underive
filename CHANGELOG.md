@@ -4,7 +4,11 @@ Notable changes to cargo-underive. It follows [Semantic Versioning](https://semv
 
 ## Unreleased
 
-- A run warns when the source has code that is compiled for no platform that is checked, such as `#[cfg(windows)]` on Linux, and names the places. A derive that only such code uses is reported as unused, and nothing said so before. `--target`, or `targets` in `Cargo.toml`, adds the platform.
+- A run warns when the source has code that is compiled for no platform that is checked, such as `#[cfg(windows)]` on Linux, and names the places. A derive that only such code uses is reported as unused, and nothing said so before. `--target`, or `targets` in `Cargo.toml`, adds the platform. The branches of `cfg_if!` and `cfg_select!` and a `#[cfg_attr(..., path = "...")]` are read too.
+- `--skip-target`, or `skip-targets` in `Cargo.toml`, says that the code for a platform is left out on purpose, and the run does not warn about it. The target need not be installed.
+- The JSON has those places, in `left_out_for_platform`.
+- With `--clippy`, the list of kept derives says "the compiler or clippy warns".
+- The release workflow starts itself again when GitHub gave a job no runner.
 
 ## 0.8.0 (2026-12-29)
 

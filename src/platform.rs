@@ -134,47 +134,82 @@ pub struct Site {
     pub predicate: Predicate,
 }
 
+/// The code that no check configuration compiles because of the platform.
+#[derive(Default)]
+pub struct LeftOut<'w> {
+    /// The places to warn about.
+    pub sites: Vec<&'w Site>,
+    /// How many more are compiled for a target that is skipped, and so left out on purpose.
+    pub on_purpose: usize,
+}
+
 /// The sites in the compiled files that hold in none of the check configurations, whatever
-/// the features are. Nothing when the compiler does not say what a target sets.
+/// the features are. Those that can hold on one of the `skipped` targets are only counted.
+/// Nothing when the compiler does not say what the platform of a configuration sets; an
+/// error when it does not know a skipped target.
 pub fn left_out<'w>(
     workspace: &'w Workspace,
     checks: &[Check],
     compiled: &BTreeSet<PathBuf>,
-) -> Vec<&'w Site> {
+    skipped: &[String],
+) -> Result<LeftOut<'w>, String> {
+    let skipped = skipped
+        .iter()
+        .map(|target| {
+            TargetCfg::of(&workspace.root, Some(target))
+                .ok_or_else(|| format!("the compiler does not know the target `{target}` to skip"))
+        })
+        .collect::<Result<Vec<TargetCfg>, String>>()?;
     let targets: BTreeSet<Option<&str>> = checks.iter().map(|c| c.target.as_deref()).collect();
     let Some(targets) = targets
         .into_iter()
         .map(|target| TargetCfg::of(&workspace.root, target))
         .collect::<Option<Vec<TargetCfg>>>()
     else {
-        return Vec::new();
+        return Ok(LeftOut::default());
     };
-    let nowhere = |site: &&Site| {
-        targets
-            .iter()
-            .all(|target| site.predicate.holds(target) == Some(false))
-    };
-    let sites = workspace.platform_code.iter();
-    sites
-        .filter(|site| compiled.contains(&site.file))
-        .filter(nowhere)
-        .collect()
+    let mut left_out = LeftOut::default();
+    for site in &workspace.platform_code {
+        let nowhere = |targets: &[TargetCfg]| {
+            targets
+                .iter()
+                .all(|target| site.predicate.holds(target) == Some(false))
+        };
+        if !compiled.contains(&site.file) || !nowhere(&targets) {
+            continue;
+        }
+        if nowhere(&skipped) {
+            left_out.sites.push(site);
+        } else {
+            left_out.on_purpose += 1;
+        }
+    }
+    Ok(left_out)
 }
 
-/// An attribute on one line, and cut when it is long.
-fn on_one_line(written: &str) -> String {
-    const LONGEST: usize = 72;
+/// An attribute on one line.
+pub fn on_one_line(written: &str) -> String {
     let line = written.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line = line
-        .replace("( ", "(")
+    line.replace("( ", "(")
         .replace(", )", ")")
-        .replace(" )", ")");
+        .replace(" )", ")")
+}
+
+/// The same, cut when it is long.
+fn shortened(written: &str) -> String {
+    const LONGEST: usize = 72;
+    let line = on_one_line(written);
     if line.chars().count() <= LONGEST {
         return line;
     }
     let cut: String = line.chars().take(LONGEST).collect();
     format!("{cut}...")
 }
+
+/// What to do about the warning.
+const ADVICE: &str = "  to check that code, name a target with `--target` or as `targets` in the `underive` \
+     table of Cargo.toml;\n  to leave it out on purpose, name one with `--skip-target` or as \
+     `skip-targets` there";
 
 /// The warning for those sites: the first of each condition, three at most.
 pub fn warning(sites: &[&Site], root: &Path) -> String {
@@ -200,16 +235,13 @@ pub fn warning(sites: &[&Site], root: &Path) -> String {
             "    {}:{}  {}\n",
             file.display(),
             site.line,
-            on_one_line(&site.written)
+            shortened(&site.written)
         ));
     }
     if shown.len() > 3 {
         text.push_str(&format!("    and {} more conditions\n", shown.len() - 3));
     }
-    text.push_str(
-        "  name the platforms with `--target`, or as `targets` in the `underive` table of \
-         Cargo.toml",
-    );
+    text.push_str(ADVICE);
     text
 }
 
@@ -315,8 +347,10 @@ mod tests {
         assert_eq!(
             warning(&one.iter().collect::<Vec<_>>(), Path::new("/w")),
             "1 place is compiled for no platform that is checked, so a derive that only that \
-             code uses is reported as unused:\n    src/sys.rs:12  #[cfg(windows)]\n  name the \
-             platforms with `--target`, or as `targets` in the `underive` table of Cargo.toml"
+             code uses is reported as unused:\n    src/sys.rs:12  #[cfg(windows)]\n  to check \
+             that code, name a target with `--target` or as `targets` in the `underive` table \
+             of Cargo.toml;\n  to leave it out on purpose, name one with `--skip-target` or as \
+             `skip-targets` there"
         );
         let many = [
             site("/w/src/a.rs", 1, "#[cfg(windows)]"),
@@ -344,7 +378,8 @@ mod tests {
             "#[cfg(all(not(windows), feature = \"jemalloc\"))]"
         );
         let long = format!("#[cfg(any({}))]", ["target_os = \"freebsd\""; 6].join(", "));
-        let shown = on_one_line(&long);
+        assert_eq!(on_one_line(&long), long);
+        let shown = shortened(&long);
         assert_eq!(shown.chars().count(), 75, "{shown}");
         assert!(shown.ends_with("..."), "{shown}");
     }

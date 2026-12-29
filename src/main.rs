@@ -64,6 +64,12 @@ struct Args {
     #[arg(long, value_name = "TRIPLE")]
     target: Vec<String>,
 
+    /// Say that the code for this platform, such as x86_64-unknown-freebsd, is left out on
+    /// purpose, so that the run does not warn about it. The target need not be installed.
+    /// May be given more than once.
+    #[arg(long, value_name = "TRIPLE")]
+    skip_target: Vec<String>,
+
     /// Leave the derives of these traits alone, such as Debug,Eq,Copy. May be given more
     /// than once. Takes the place of what Cargo.toml says.
     #[arg(long, value_name = "TRAITS", conflicts_with = "only")]
@@ -225,9 +231,29 @@ fn run(args: &Args) -> Result<bool, String> {
     for why in &baseline.left_out {
         eprintln!("warning: {why}");
     }
-    let left_out = platform::left_out(&workspace, &baseline.checks, &baseline.seen.compiled);
-    if !left_out.is_empty() {
-        eprintln!("warning: {}", platform::warning(&left_out, &workspace.root));
+    let mut skipped: Vec<String> = match &workspace.settings {
+        Some((_, settings)) => settings.skip_targets.clone(),
+        None => Vec::new(),
+    };
+    skipped.extend(args.skip_target.iter().cloned());
+    let left_out = platform::left_out(
+        &workspace,
+        &baseline.checks,
+        &baseline.seen.compiled,
+        &skipped,
+    )?;
+    if !left_out.sites.is_empty() {
+        eprintln!(
+            "warning: {}",
+            platform::warning(&left_out.sites, &workspace.root)
+        );
+    }
+    match left_out.on_purpose {
+        0 => {}
+        1 => note("1 place is compiled only for a target that is skipped".to_owned()),
+        n => note(format!(
+            "{n} places are compiled only for a target that is skipped"
+        )),
     }
     let configurations: Vec<String> = baseline.checks.iter().map(Check::name).collect();
     if configurations.len() > 1 {
@@ -270,6 +296,7 @@ fn run(args: &Args) -> Result<bool, String> {
         imports_removed: 0,
         unused: Vec::new(),
         kept_for_warnings: Vec::new(),
+        left_out_for_platform: left_out.sites,
     };
     if candidates.is_empty() {
         if args.json {
@@ -392,7 +419,7 @@ fn run(args: &Args) -> Result<bool, String> {
     if !unused.is_empty() && !args.fix && !args.quiet {
         eprintln!("run `cargo underive --fix` to remove them");
     }
-    let kept = report::kept(&kept_for_warnings, &base);
+    let kept = report::kept(&kept_for_warnings, &base, clippy);
     if !kept.is_empty() {
         println!();
         print!("{kept}");

@@ -130,14 +130,18 @@ warning: 13 places are compiled for no platform that is checked, so a derive tha
     src/clean.rs:146  #[cfg(windows)]
     tests/lib.rs:169  #[cfg(target_os = "linux")]
     tests/lib.rs:216  #[cfg(target_family = "windows")]
-  name the platforms with `--target`, or as `targets` in the `underive` table of Cargo.toml
+  to check that code, name a target with `--target` or as `targets` in the `underive` table of Cargo.toml;
+  to leave it out on purpose, name one with `--skip-target` or as `skip-targets` there
 ```
+
+Code for a platform you cannot compile for can be left out on purpose: `--skip-target x86_64-unknown-freebsd` says so, and the run no longer warns about the code that is compiled there. Nothing more is compiled, so that target need not be installed.
 
 What a workspace needs can be written in `Cargo.toml`, so that nobody has to remember the flags:
 
 ```toml
 [workspace.metadata.underive]
 targets = ["x86_64-pc-windows-msvc"]
+skip-targets = ["x86_64-unknown-freebsd"]
 features = [["tls", "json"]]
 no-default-features = true
 ```
@@ -185,11 +189,14 @@ That covers the compiler's own lints. If the workspace holds itself to clippy as
   ],
   "kept_for_warnings": [
     { "file": "src/table.rs", "line": 5, "type": "Table", "trait": "PartialEq", "warning": "field `loaded` is never read" }
+  ],
+  "left_out_for_platform": [
+    { "file": "src/sys.rs", "line": 40, "condition": "#[cfg(windows)]" }
   ]
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them. `left_out_for_platform` has the places that are compiled for no platform that was checked, which the warning above is about.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

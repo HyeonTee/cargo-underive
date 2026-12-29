@@ -73,7 +73,7 @@ If the candidate rules changed, the prototype has to learn the new rule too (`ca
 2. Rename the `Unreleased` section of `CHANGELOG.md` to the version and the date.
 3. Run the checks, and `cargo publish --dry-run --locked`.
 4. Push to `main` and wait for CI.
-5. Push the tag `vX.Y.Z` on that commit. `.github/workflows/release.yml` checks that the tag matches the version, runs the tests and publishes to crates.io through Trusted Publishing; the repository holds no token. It then makes the GitHub release of the tag, with the changelog of the version as its text, and attaches a binary for each platform. If a binary fails, the crate is published all the same: run the workflow by hand with the tag (`gh workflow run release.yml -f tag=vX.Y.Z`), which publishes nothing and makes the release and the binaries again.
+5. Push the tag `vX.Y.Z` on that commit. `.github/workflows/release.yml` checks that the tag matches the version, runs the tests and publishes to crates.io through Trusted Publishing; the repository holds no token. It then makes the GitHub release of the tag, with the changelog of the version as its text, and attaches a binary for each platform. When GitHub gives a job for a binary no runner and cancels it, the workflow starts itself again for the tag, twice at most. If a binary fails, the crate is published all the same: run the workflow by hand with the tag (`gh workflow run release.yml -f tag=vX.Y.Z`), which publishes nothing and makes the release and the binaries again.
 6. Install the published version somewhere temporary and run it once: `cargo install cargo-underive --version X.Y.Z --locked --root <dir>`.
 
 A published version cannot be replaced, and a tag for a version that is already on crates.io makes the release workflow fail.
