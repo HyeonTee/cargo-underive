@@ -87,6 +87,24 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
         }
     }
 
+    // binary operation `==` cannot be applied to type `&Pt`; cannot compare `&Pt`
+    //
+    // The operator alone tells the trait. The notes that name it are not always there:
+    // 1.103 leaves them out when the operands are references.
+    for c in captures(&diagnostic.message, &["cannot compare `", "`"]) {
+        add(c[0], "PartialEq");
+    }
+    for c in captures(
+        &diagnostic.message,
+        &["binary operation `", "` cannot be applied to type `", "`"],
+    ) {
+        match c[0] {
+            "==" | "!=" => add(c[1], "PartialEq"),
+            "<" | "<=" | ">" | ">=" => add(c[1], "PartialOrd"),
+            _ => {}
+        }
+    }
+
     // no method named `clone` found for struct `Tick` in the current scope
     for c in captures(&diagnostic.message, &["named `", "` found for "]) {
         let item = c[0];
@@ -450,6 +468,35 @@ mod tests {
                 .iter()
                 .all(|n| n.defined_in == Some("/w/src/id.rs".into()))
         );
+    }
+
+    #[test]
+    fn a_comparison_is_read_from_its_operator() {
+        // Without the notes, as 1.103 words it when the operands are references.
+        let read = |message: &str| {
+            let error = diagnostic(message);
+            pairs(&attribute(&error))
+                .into_iter()
+                .map(|(name, tr)| (name.to_owned(), tr))
+                .collect::<Vec<_>>()
+        };
+        let eq = [("Pt".to_owned(), Trait::PartialEq)];
+        let ord = [("Pt".to_owned(), Trait::PartialOrd)];
+        assert_eq!(read("cannot compare `&Pt`"), eq);
+        assert_eq!(
+            read("binary operation `!=` cannot be applied to type `&Pt`"),
+            eq
+        );
+        assert_eq!(
+            read("binary operation `<` cannot be applied to type `&Pt`"),
+            ord
+        );
+        assert_eq!(
+            read("binary operation `>=` cannot be applied to type `Pt`"),
+            ord
+        );
+        // Arithmetic is not about a derive.
+        assert!(read("binary operation `+` cannot be applied to type `Pt`").is_empty());
     }
 
     #[test]

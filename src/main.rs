@@ -15,7 +15,6 @@ mod workspace;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 
@@ -76,9 +75,6 @@ struct Args {
     verbose: bool,
 }
 
-/// Set by Ctrl-C. The search stops before its next compile and the files are put back.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
 /// What the run found, as an exit code: 0 for nothing unused or fixed, 1 for unused derives
 /// that were only reported, 2 for an error.
 fn main() -> ExitCode {
@@ -96,7 +92,7 @@ fn main() -> ExitCode {
         Ok(_) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
-            if INTERRUPTED.load(Ordering::SeqCst) {
+            if check::interrupted() {
                 ExitCode::from(130)
             } else {
                 ExitCode::from(2)
@@ -128,8 +124,9 @@ fn run(args: &Args) -> Result<bool, String> {
     if !args.allow_dirty {
         require_clean_tree(&workspace.root)?;
     }
-    // After this, Ctrl-C no longer ends the process, so the files can be put back.
-    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)).map_err(|e| e.to_string())?;
+    // After this, Ctrl-C and the signals that ask the process to end (SIGTERM, SIGHUP) no
+    // longer end it on the spot: the search stops, and the files are put back first.
+    ctrlc::set_handler(check::interrupt).map_err(|e| e.to_string())?;
 
     note("checking the workspace as it is".to_owned());
     let check = Check {
@@ -142,7 +139,11 @@ fn run(args: &Args) -> Result<bool, String> {
         targets: args.target.clone(),
     };
     let baseline = configure::baseline(&workspace, &check, &request).map_err(|e| {
-        format!("{e}. Run `cargo check --workspace --all-targets` to see the errors.")
+        if check::interrupted() {
+            "interrupted; the source files were not changed".to_owned()
+        } else {
+            format!("{e}. Run `cargo check --workspace --all-targets` to see the errors.")
+        }
     })?;
     for why in &baseline.left_out {
         eprintln!("warning: {why}");
@@ -329,19 +330,19 @@ fn require_clean_tree(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Stops the search at the next compile once Ctrl-C was pressed.
+/// Stops the search at the next compile once the process was asked to stop.
 struct Guarded<'a, 'w> {
     tree: &'a mut Tree<'w>,
 }
 
 impl Build for Guarded<'_, '_> {
     fn build(&mut self, removed: &BTreeSet<DeriveId>) -> Result<Outcome, BuildError> {
-        if INTERRUPTED.load(Ordering::SeqCst) {
+        if check::interrupted() {
             return Err(BuildError::Interrupted);
         }
         let outcome = self.tree.build(removed);
-        // cargo is stopped by the same Ctrl-C, so what it returned is not an answer.
-        if INTERRUPTED.load(Ordering::SeqCst) {
+        // cargo was stopped as well, so what it returned is not an answer.
+        if check::interrupted() {
             return Err(BuildError::Interrupted);
         }
         outcome

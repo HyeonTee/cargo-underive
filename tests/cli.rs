@@ -513,3 +513,68 @@ fn the_manifest_path_picks_the_workspace() {
     // Outside the workspace, paths are shown from its root.
     assert!(run.stdout.starts_with("src/lib.rs:"), "{}", run.stdout);
 }
+
+/// A signal that asks the process to end, as a cancelled CI job or `timeout` sends it, is
+/// not Ctrl-C: it reaches this process only, and cargo goes on compiling.
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_stops_cargo_and_puts_the_files_back() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let copy = Copy::of("same-name", "sigterm");
+    let before = (copy.read("src/a.rs"), copy.read("src/b.rs"));
+    std::fs::copy(copy.path().join("src/a.rs"), copy.path().join("a.original")).unwrap();
+
+    // A cargo that hangs in the first compile of edited source. It says so in a file, and
+    // it would hang for longer than the test waits.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let script = copy.path().join("hanging-cargo");
+    let text = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = check ] && ! cmp -s src/a.rs a.original; then\n\
+         : > hanging\n\
+         exec sleep 120\n\
+         fi\n\
+         exec '{cargo}' \"$@\"\n"
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-underive"))
+        .current_dir(copy.path())
+        .arg("--allow-dirty")
+        .env("CARGO", &script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "waited too long for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("the compile of the edited source", &mut || {
+        copy.path().join("hanging").exists()
+    });
+    assert_ne!(copy.read("src/a.rs"), before.0);
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let mut status = None;
+    wait_for("the process to end", &mut || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    assert_eq!(status.unwrap().code(), Some(130));
+    assert_eq!((copy.read("src/a.rs"), copy.read("src/b.rs")), before);
+}

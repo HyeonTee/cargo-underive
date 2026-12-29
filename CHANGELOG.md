@@ -2,6 +2,11 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- The source files are put back when the process is asked to end with SIGTERM or SIGHUP, as they already were after Ctrl-C: when a CI job is cancelled, a `timeout` runs out or the terminal is closed. Before, such a signal left the files with the derives removed. The cargo that is running is stopped too, so the files are back at once.
+- A comparison error is read from its operator. The 1.103 compiler, which is nightly now, no longer says which trait is missing when references are compared (``cannot compare `&Order` ``), and a search then had to bisect: on ripgrep it took 37 compiles where it now takes 10.
+
 ## 0.4.0 (2026-12-28)
 
 - `--target <TRIPLE>` also compiles for that platform, so that a derive only `#[cfg(windows)]` code uses is not reported from Linux.

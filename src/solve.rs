@@ -623,6 +623,14 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(unused, expected, "{name}: {rounds:#?}");
+        // A guess costs compiles and never shows in the answer. A compiler that words an
+        // error in a way `attribute` does not read is noticed here.
+        assert!(
+            steps
+                .iter()
+                .all(|step| matches!(step, Step::Restored | Step::Compiled)),
+            "{name} was searched with a guess: {rounds:#?}"
+        );
 
         // The copy is what it was, byte for byte.
         for file in &workspace.files {

@@ -1,9 +1,12 @@
 //! Compiles the workspace with `cargo check` and collects what the compiler says.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::Deserialize;
 
@@ -182,6 +185,71 @@ pub struct Check {
     pub sources: Option<BTreeSet<PathBuf>>,
 }
 
+/// Set once the process was asked to stop.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The cargo processes that are running now, by process id, so that [`interrupt`] can
+/// stop them.
+static RUNNING: Mutex<BTreeMap<u32, Child>> = Mutex::new(BTreeMap::new());
+
+fn running() -> MutexGuard<'static, BTreeMap<u32, Child>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Asks the search to stop: for Ctrl-C and for the signals that end a process (SIGTERM,
+/// SIGHUP).
+///
+/// The cargo that is running is stopped as well. Ctrl-C in a terminal reaches cargo on its
+/// own, but a signal sent to this process alone does not, and whoever sent it may not wait
+/// for a compile to finish before it kills the process for good.
+pub fn interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    for child in running().values_mut() {
+        let _ = child.kill();
+    }
+}
+
+/// Whether [`interrupt`] was called.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Runs the command to its end and returns what it printed, as `Command::output` does,
+/// but keeps the child where [`interrupt`] finds it.
+fn output_of(command: &mut Command) -> std::io::Result<Output> {
+    fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let id = child.id();
+    running().insert(id, child);
+    // A request to stop that came before the child was stored did not reach it.
+    if interrupted() {
+        interrupt();
+    }
+    // Both pipes are read at once: a child that fills one while the other is being read
+    // would wait forever.
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let stderr = scope.spawn(|| read_all(stderr));
+        (read_all(stdout), stderr.join().unwrap_or_default())
+    });
+    let child = running().remove(&id);
+    let status = child.expect("the child was stored above").wait()?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Tells the cargo-underive binary that it was started as the compiler wrapper.
 pub const WRAPPER_ENV: &str = "CARGO_UNDERIVE_RUSTC_WRAPPER";
 
@@ -230,7 +298,7 @@ impl Check {
                 .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
                 .env(WRAPPER_ENV, "1");
         }
-        let output = command.output().map_err(CheckError::Spawn)?;
+        let output = output_of(&mut command).map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let Parsed {
             mut errors,
