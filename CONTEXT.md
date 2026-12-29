@@ -15,8 +15,16 @@ An attribute that only has meaning while a certain derive is present, such as `#
 _Avoid_: inert attribute, derive attribute
 
 **Candidate**:
-A derive that cargo-underive is allowed to remove. A derive that is out of scope is not a candidate and is never touched: a trait it does not handle, a public type in a crate that is not closed, or code that no check configuration is known to compile (a file outside every target, or anything under a `#[cfg]` that asks for more than `test` and features).
+A derive that cargo-underive is allowed to remove. A derive that is out of scope is not a candidate and is never touched: a trait it does not handle, a trait that is not checked in this run, a derive under a keep comment, a public type in a crate that is not closed, or code that no check configuration is known to compile (a file outside every target, or anything under a `#[cfg]` that asks for more than `test` and features).
 _Avoid_: target
+
+**Checked trait**:
+A handled trait whose derives a run looks at. Every handled trait is checked unless `--skip`, `--only` or the `underive` table of `Cargo.toml` says otherwise.
+_Avoid_: enabled trait, active trait
+
+**Keep comment**:
+A comment on a derive attribute, `// underive: keep` or `// underive: keep Debug, Clone`, that takes the attribute's derives, or the ones it names, out of the candidates. It is on the line above the attribute or at the end of its last line.
+_Avoid_: marker, annotation, ignore comment
 
 **Closed crate**:
 A crate whose types cannot be used from outside the workspace: a package with `publish = false`, or a target that is not a library, such as a binary. Its public types are candidates too.

@@ -2,6 +2,12 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- `--skip <TRAITS>` leaves the derives of those traits alone, and `--only <TRAITS>` checks those and no others: `cargo underive --skip Debug,Eq,Copy`. The same can be written in `Cargo.toml`, as `skip` or `only` in `[workspace.metadata.underive]`, or in `[package.metadata.underive]` for a package that is not in a workspace. The command line takes the place of the table, and `--all-traits` checks every trait whatever the table says.
+- A comment on a derive attribute keeps its derives: `// underive: keep` for all of them, `// underive: keep Debug, Clone` for the ones it names. It is on the line above the attribute or at the end of it. A keep comment that does nothing is reported as a warning.
+- The JSON has the traits that were checked, in `traits`.
+
 ## 0.5.0 (2026-12-29)
 
 - A derive is no longer reported as unused when the workspace compiles without it only with a warning it does not have now, so `--fix` no longer leaves new warnings behind. That happened with `.clone()` on a reference (the compiler warns that the call does nothing), with a field that only a derived `PartialEq`, `Hash` or `Serialize` reads (the field is never read), and with a lint the workspace turned on, such as `missing_debug_implementations`. Those derives are listed after the result with the warning, and in `kept_for_warnings` in the JSON. Only the compiler's own lints count, at the levels the workspace gives them; clippy is not run.

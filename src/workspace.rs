@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
+use crate::select::Settings;
+
 use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome, Source};
 use crate::edit::{self, DeriveRef};
 use crate::scan::{self, Condition, Trait, TypeDecl};
@@ -71,6 +73,12 @@ pub struct Workspace {
     /// The `.rs` files that could not be read or parsed, each with the reason. Their
     /// derives are not looked at.
     pub skipped: Vec<(PathBuf, String)>,
+    /// The `underive` table of `Cargo.toml`, with the name of the table it is in
+    /// (ADR-0009).
+    pub settings: Option<(&'static str, Settings)>,
+    /// The keep comments that do nothing as they are written, and the `underive` tables
+    /// that are not read: where, and why.
+    pub stray: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -78,6 +86,8 @@ pub enum WorkspaceError {
     /// `cargo metadata` could not be started or failed.
     Metadata(String),
     Io(PathBuf, std::io::Error),
+    /// The `underive` table of this name in `Cargo.toml` cannot be read.
+    Settings(&'static str, String),
 }
 
 impl std::fmt::Display for WorkspaceError {
@@ -85,6 +95,7 @@ impl std::fmt::Display for WorkspaceError {
         match self {
             WorkspaceError::Metadata(why) => write!(f, "cargo metadata failed: {why}"),
             WorkspaceError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            WorkspaceError::Settings(table, why) => write!(f, "[{table}] in Cargo.toml: {why}"),
         }
     }
 }
@@ -95,7 +106,14 @@ impl std::error::Error for WorkspaceError {}
 struct Metadata {
     workspace_root: PathBuf,
     packages: Vec<Package>,
+    /// `[workspace.metadata]`, `null` without one.
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
+
+/// Where the settings of a workspace are, and of a package that is not in one.
+const WORKSPACE_TABLE: &str = "workspace.metadata.underive";
+const PACKAGE_TABLE: &str = "package.metadata.underive";
 
 #[derive(Deserialize)]
 struct Package {
@@ -106,6 +124,9 @@ struct Package {
     targets: Vec<Target>,
     #[serde(default)]
     features: BTreeMap<String, serde_json::Value>,
+    /// `[package.metadata]`, `null` without one.
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +181,41 @@ impl Workspace {
             }
         }
 
+        // The settings are the workspace's. A package's own are read only when its
+        // `Cargo.toml` is the workspace's as well.
+        let root = resolve(&metadata.workspace_root)?;
+        let mut stray = Vec::new();
+        let mut tables = Vec::new();
+        if let Some(table) = metadata.metadata.get("underive") {
+            tables.push((WORKSPACE_TABLE, table));
+        }
+        for package in &metadata.packages {
+            let Some(table) = package.metadata.get("underive") else {
+                continue;
+            };
+            let manifest = resolve(&package.manifest_path)?;
+            if manifest.parent() == Some(root.as_path()) && tables.is_empty() {
+                tables.push((PACKAGE_TABLE, table));
+            } else {
+                let manifest = manifest.strip_prefix(&root).unwrap_or(&manifest);
+                stray.push((
+                    manifest.display().to_string(),
+                    format!(
+                        "[{PACKAGE_TABLE}] is not read; the settings of a workspace are in \
+                         [{WORKSPACE_TABLE}]"
+                    ),
+                ));
+            }
+        }
+        let settings = match tables.first() {
+            Some(&(name, table)) => {
+                let settings = serde_json::from_value::<Settings>(table.clone())
+                    .map_err(|e| WorkspaceError::Settings(name, e.to_string()))?;
+                Some((name, settings))
+            }
+            None => None,
+        };
+
         let mut files = Vec::new();
         let mut skipped = Vec::new();
         for (path, (closed, manifest)) in found {
@@ -170,30 +226,53 @@ impl Workspace {
                     continue;
                 }
             };
-            match scan::scan(&source) {
-                Ok(types) if types.is_empty() => {}
-                Ok(types) => files.push(SourceFile {
+            let scanned = match scan::scan_file(&source) {
+                Ok(scanned) => scanned,
+                Err(e) => {
+                    skipped.push((path, e.to_string()));
+                    continue;
+                }
+            };
+            for (line, why) in scanned.stray {
+                let file = path.strip_prefix(&root).unwrap_or(&path);
+                stray.push((format!("{}:{line}", file.display()), why));
+            }
+            if !scanned.types.is_empty() {
+                files.push(SourceFile {
                     path,
                     source,
-                    types,
+                    types: scanned.types,
                     closed,
                     manifest,
-                }),
-                Err(e) => skipped.push((path, e.to_string())),
+                });
             }
         }
         Ok(Workspace {
-            root: resolve(&metadata.workspace_root)?,
+            root,
             has_features: metadata.packages.iter().any(|p| !p.features.is_empty()),
             files,
             skipped,
+            settings,
+            stray,
         })
+    }
+
+    /// How many handled derives a keep comment asks to stay.
+    pub fn kept_by_comment(&self) -> usize {
+        let types = self.files.iter().flat_map(|file| &file.types);
+        types
+            .flat_map(|decl| &decl.derive_attrs)
+            .flat_map(|attr| &attr.traits)
+            .filter(|derived| derived.kept && derived.handled.is_some())
+            .count()
     }
 
     /// The candidates, in the order of the files and of the source.
     ///
-    /// A derive is a candidate when its trait is handled, the compiles of the unchanged
-    /// workspace are known to have seen it, and nothing outside the workspace can use it.
+    /// A derive is a candidate when its trait is handled, no keep comment asks for it to
+    /// stay, the compiles of the unchanged workspace are known to have seen it, and nothing
+    /// outside the workspace can use it. The traits that a run leaves out are taken from
+    /// these afterwards (ADR-0009).
     pub fn candidates(&self, seen: &Seen) -> Vec<Candidate> {
         let mut candidates = Vec::new();
         for (file_index, file) in self.files.iter().enumerate() {
@@ -214,7 +293,9 @@ impl Workspace {
                 }
                 for (attr, derive_attr) in decl.derive_attrs.iter().enumerate() {
                     for (tr, derived) in derive_attr.traits.iter().enumerate() {
-                        if let Some(handled) = derived.handled {
+                        if let Some(handled) = derived.handled
+                            && !derived.kept
+                        {
                             candidates.push(Candidate {
                                 id: DeriveId {
                                     file: file_index,

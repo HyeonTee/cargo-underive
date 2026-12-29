@@ -111,6 +111,8 @@ pub struct Result<'a> {
     pub workspace_root: &'a Path,
     /// The names of the check configurations that were compiled.
     pub configurations: &'a [String],
+    /// The names of the traits whose derives were checked (ADR-0009).
+    pub traits: Vec<&'static str>,
     pub candidates: usize,
     pub rounds: usize,
     pub fixed: bool,
@@ -160,6 +162,7 @@ pub fn json(result: &Result) -> String {
     serde_json::json!({
         "workspace_root": result.workspace_root.to_string_lossy(),
         "configurations": result.configurations,
+        "traits": result.traits,
         "candidates": result.candidates,
         "rounds": result.rounds,
         "fixed": result.fixed,
@@ -244,6 +247,7 @@ crates/a/src/lib.rs:8  주문      Clone
         let result = Result {
             workspace_root: Path::new("/w"),
             configurations: &configurations,
+            traits: vec!["Hash", "PartialOrd"],
             candidates: 7,
             rounds: 3,
             fixed: false,
@@ -257,6 +261,7 @@ crates/a/src/lib.rs:8  주문      Clone
             serde_json::json!({
                 "workspace_root": "/w",
                 "configurations": ["default features", "all features"],
+                "traits": ["Hash", "PartialOrd"],
                 "candidates": 7,
                 "rounds": 3,
                 "fixed": false,

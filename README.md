@@ -39,12 +39,49 @@ cargo underive --manifest-path <PATH>
 cargo underive --features <LIST>        also compile with these features
 cargo underive --no-default-features    also compile without the default features
 cargo underive --target <TRIPLE>        also compile for this platform
+cargo underive --skip <TRAITS>          leave the derives of these traits alone
+cargo underive --only <TRAITS>          check the derives of these traits and no others
+cargo underive --all-traits             check every trait, whatever Cargo.toml says
 cargo underive --json           print the result as JSON
 cargo underive --quiet          print only the result
 cargo underive --verbose        also print the compiler errors it could not read
 ```
 
 The exit code is 0 when nothing is unused or `--fix` removed it, 1 when unused derives were reported, and 2 on an error.
+
+## Choosing what is checked
+
+Some derives are there on purpose although nothing uses them: `Debug` for the day you need to print the value, `Eq` next to `PartialEq`. Leave those traits out, on the command line or in `Cargo.toml`:
+
+```text
+cargo underive --skip Debug,Eq,Copy
+```
+
+```toml
+[workspace.metadata.underive]
+skip = ["Debug", "Eq", "Copy"]
+```
+
+`only = ["Serialize", "Deserialize"]` and `--only` check those traits and no others. A package that is not in a workspace has the table as `[package.metadata.underive]`. The command line takes the place of the table, and `--all-traits` checks everything once.
+
+A derive that stays keeps the ones it needs. With `--skip Eq`, the `PartialEq` of a type that derives `Eq` is used, since `Eq` does not compile without it.
+
+To keep the derives of one type, write a comment on the attribute:
+
+```rust
+// underive: keep Debug
+#[derive(Debug, Clone, PartialEq)]
+struct Config {
+    verbose: bool,
+}
+
+#[derive(Debug, Clone)] // underive: keep
+struct Probe;
+```
+
+The comment is on the line above the attribute or at the end of it. With names it keeps those derives, without names every derive of the attribute. A keep comment that does nothing, such as one that names a trait the attribute does not derive, is reported as a warning.
+
+With the traits a workspace keeps as a rule left out and the exceptions marked, `cargo underive` exits with 0 until a derive goes out of use, which makes it a check for CI.
 
 ## How it works
 
@@ -69,7 +106,7 @@ It leaves alone what those compiles cannot answer for:
 - code under a `#[cfg(...)]` that asks for more than `test` and features, such as `#[cfg(windows)]` or `#[cfg(not(feature = "std"))]`, and files that are not part of any target;
 - a use under such a condition when it does not hold in any of the compiles;
 - derives inside macros and behind `cfg_attr`;
-- uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; keep it if you want it for debugging.
+- uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; if you want it for debugging, skip the trait or mark the derive (see "Choosing what is checked").
 
 `--fix` also removes the imports that the removed derives leave unused, such as `use serde::Serialize;`. An import that was unused before is not touched.
 
@@ -92,6 +129,7 @@ Here nothing compares two tables, and the derived `PartialEq` is the only code t
 {
   "workspace_root": "/path/to/workspace",
   "configurations": ["default features", "all features"],
+  "traits": ["Clone", "PartialEq", "PartialOrd", "Ord", "Hash", "Default", "Serialize", "Deserialize"],
   "candidates": 214,
   "rounds": 4,
   "fixed": false,
@@ -105,7 +143,7 @@ Here nothing compares two tables, and the derived `PartialEq` is the only code t
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `kept_for_warnings` has the derives that stay because the compiler warns without them.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked. `kept_for_warnings` has the derives that stay because the compiler warns without them.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

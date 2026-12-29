@@ -3,6 +3,7 @@
 //! Every position is a byte range in the source text, so that the edits can be made on the
 //! text itself and leave the rest of the file exactly as it was (ADR-0004).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use proc_macro2::Span;
@@ -170,6 +171,8 @@ pub struct DerivedTrait {
     pub path: String,
     /// `None` when the trait is out of scope. Such a derive is never touched.
     pub handled: Option<Trait>,
+    /// A keep comment on the attribute asks for this derive to stay (ADR-0009).
+    pub kept: bool,
     pub span: Range<usize>,
 }
 
@@ -195,22 +198,124 @@ impl std::fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-/// Returns the types in `source` that have a derive attribute, in source order.
+/// What a source file holds.
+pub struct Scanned {
+    /// The types that have a derive attribute, in source order.
+    pub types: Vec<TypeDecl>,
+    /// The keep comments that do nothing as they are written, each with its line and the
+    /// reason, in the order of the lines.
+    pub stray: Vec<(usize, String)>,
+}
+
+/// The types alone.
+#[cfg(test)]
+pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
+    scan_file(source).map(|scanned| scanned.types)
+}
+
+/// Returns the types in `source` that have a derive attribute, and what is wrong with its
+/// keep comments.
 ///
 /// A derive that is not written directly on a type is not returned: one inside a macro
 /// definition or a macro call, and one behind `cfg_attr`.
-pub fn scan(source: &str) -> Result<Vec<TypeDecl>, ScanError> {
+///
+/// A keep comment is `// underive: keep`, for every derive of an attribute, or
+/// `// underive: keep Debug, Clone`, for the ones it names. It is on the line above the
+/// attribute, with nothing but other `//` comments between them, or at the end of the
+/// attribute's last line (ADR-0009).
+pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
     let file = syn::parse_file(source).map_err(|e| ScanError {
         line: e.span().start().line,
         message: e.to_string(),
     })?;
+    let mut comments = BTreeMap::new();
+    let mut stray = Vec::new();
+    // A line of a string that reads like a keep comment is not one.
+    let mut in_literals = None;
+    for (index, line) in source.lines().enumerate() {
+        if let Some(comment) = plain_comment(line.trim_start()) {
+            let mut asked = keep_comment(comment);
+            if asked.is_some()
+                && in_literals
+                    .get_or_insert_with(|| lines_in_literals(source))
+                    .contains(&(index + 1))
+            {
+                asked = None;
+            }
+            if let Some(Err(why)) = &asked {
+                stray.push((index + 1, why.clone()));
+            }
+            comments.insert(index + 1, asked.and_then(Result::ok));
+        }
+    }
     let mut collector = Collector {
         offsets: Offsets::new(source),
         types: Vec::new(),
         conditions: vec![Condition::of(&file.attrs)],
+        comments,
+        stray,
     };
     collector.visit_file(&file);
-    Ok(collector.types)
+    for (line, asked) in &collector.comments {
+        if asked.is_some() {
+            let why = "this keep comment is not on a derive attribute; write it on the line \
+                       above `#[derive(...)]` or at the end of that line";
+            collector.stray.push((*line, why.to_owned()));
+        }
+    }
+    collector.stray.sort();
+    Ok(Scanned {
+        types: collector.types,
+        stray: collector.stray,
+    })
+}
+
+/// The lines that start inside a literal, such as the second line of a string.
+fn lines_in_literals(source: &str) -> BTreeSet<usize> {
+    fn walk(tokens: proc_macro2::TokenStream, lines: &mut BTreeSet<usize>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Group(group) => walk(group.stream(), lines),
+                proc_macro2::TokenTree::Literal(literal) => {
+                    let span = literal.span();
+                    lines.extend(span.start().line + 1..=span.end().line);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut lines = BTreeSet::new();
+    if let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() {
+        walk(tokens, &mut lines);
+    }
+    lines
+}
+
+/// The text of a `//` comment that is not a doc comment, given from its first character.
+fn plain_comment(text: &str) -> Option<&str> {
+    let comment = text.strip_prefix("//")?;
+    (!comment.starts_with('/') && !comment.starts_with('!')).then_some(comment)
+}
+
+/// The names a keep comment gives, none for every derive of its attribute. `None` when the
+/// comment is not addressed to cargo-underive, and an error when it is and asks for
+/// something else than `keep`.
+fn keep_comment(comment: &str) -> Option<Result<Vec<String>, String>> {
+    let asked = comment.trim().strip_prefix("underive:")?.trim();
+    let names = asked
+        .strip_prefix("keep")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    Some(match names {
+        Some(names) => Ok(names
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        None => Err(format!(
+            "`underive: {asked}` is not understood; write `underive: keep` or \
+             `underive: keep Debug, Clone`"
+        )),
+    })
 }
 
 struct Collector<'s> {
@@ -218,6 +323,10 @@ struct Collector<'s> {
     types: Vec<TypeDecl>,
     /// The conditions of the file and of the items around the current one.
     conditions: Vec<Condition>,
+    /// The lines that are a `//` comment and nothing else, each with the names it gives
+    /// when it is a keep comment that no derive attribute has taken yet.
+    comments: BTreeMap<usize, Option<Vec<String>>>,
+    stray: Vec<(usize, String)>,
 }
 
 impl Collector<'_> {
@@ -261,14 +370,16 @@ impl Collector<'_> {
         });
     }
 
-    fn derive_attr(&self, attr: &Attribute) -> Option<DeriveAttr> {
+    fn derive_attr(&mut self, attr: &Attribute) -> Option<DeriveAttr> {
         if !matches!(attr.style, AttrStyle::Outer) || !attr.path().is_ident("derive") {
             return None;
         }
         let paths = attr
             .parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
             .ok()?;
-        let traits = paths
+        let span = self.attr_span(attr);
+        let line = attr.pound_token.span.start().line;
+        let mut traits: Vec<DerivedTrait> = paths
             .iter()
             .map(|path| {
                 let first = path.segments.first().expect("a path has a segment");
@@ -289,15 +400,56 @@ impl Collector<'_> {
                 DerivedTrait {
                     path: written,
                     handled: Trait::from_path(path),
+                    kept: false,
                     span: self.offsets.between(start, last.ident.span()),
                 }
             })
             .collect();
-        Some(DeriveAttr {
-            span: self.attr_span(attr),
-            line: attr.pound_token.span.start().line,
-            traits,
-        })
+        for (at, names) in self.keep_comments(&span, line) {
+            if names.is_empty() {
+                traits.iter_mut().for_each(|derived| derived.kept = true);
+            }
+            for name in names {
+                // `Serialize` is also the name of `serde::Serialize`.
+                let named = |derived: &&mut DerivedTrait| {
+                    derived.path == name || derived.path.rsplit("::").next() == Some(&name)
+                };
+                let mut found = false;
+                for derived in traits.iter_mut().filter(named) {
+                    derived.kept = true;
+                    found = true;
+                }
+                if !found {
+                    let why = format!(
+                        "the keep comment names `{name}`, which this attribute does not derive"
+                    );
+                    self.stray.push((at, why));
+                }
+            }
+        }
+        Some(DeriveAttr { span, line, traits })
+    }
+
+    /// The keep comments on the derive attribute that starts on `line`, each with its line
+    /// and the names it gives.
+    fn keep_comments(&mut self, span: &Range<usize>, line: usize) -> Vec<(usize, Vec<String>)> {
+        let mut found = Vec::new();
+        let mut above = line - 1;
+        while let Some(asked) = self.comments.get_mut(&above) {
+            if let Some(names) = asked.take() {
+                found.push((above, names));
+            }
+            above -= 1;
+        }
+        let source = self.offsets.source;
+        let after = source[span.end..].lines().next().unwrap_or("");
+        let last_line = source[..span.end].matches('\n').count() + 1;
+        match plain_comment(after.trim_start()).and_then(keep_comment) {
+            Some(Ok(names)) => found.push((last_line, names)),
+            Some(Err(why)) => self.stray.push((last_line, why)),
+            None => {}
+        }
+        found
     }
 
     fn attr_span(&self, attr: &Attribute) -> Range<usize> {
@@ -418,6 +570,107 @@ mod tests {
 
     fn names(attr: &DeriveAttr) -> Vec<&str> {
         attr.traits.iter().map(|t| t.path.as_str()).collect()
+    }
+
+    /// The derives of the one type in `source` that a keep comment asks to stay, and what
+    /// is wrong with the keep comments.
+    fn kept(source: &str) -> (Vec<String>, Vec<(usize, String)>) {
+        let scanned = scan_file(source).unwrap();
+        assert_eq!(scanned.types.len(), 1, "{:#?}", scanned.types);
+        let attrs = scanned.types[0].derive_attrs.iter();
+        let kept = attrs
+            .flat_map(|attr| &attr.traits)
+            .filter(|derived| derived.kept)
+            .map(|derived| derived.path.clone())
+            .collect();
+        (kept, scanned.stray)
+    }
+
+    #[test]
+    fn a_keep_comment_above_the_attribute_keeps_its_derives() {
+        let all = "// underive: keep\n#[derive(Debug, Clone)]\nstruct A;\n";
+        assert_eq!(kept(all), (vec!["Debug".into(), "Clone".into()], vec![]));
+        let named = "//underive:keep Clone,  serde::Serialize\n\
+                     #[derive(Debug, Clone, serde::Serialize)]\nstruct A;\n";
+        assert_eq!(kept(named).0, ["Clone", "serde::Serialize"]);
+        // `Serialize` is the last segment of the path that is written.
+        let by_name = "    // underive: keep Serialize Debug\n    \
+                       #[derive(Debug, Clone, serde::Serialize)]\n    struct A;\n";
+        assert_eq!(
+            kept(by_name),
+            (vec!["Debug".into(), "serde::Serialize".into()], vec![])
+        );
+        // Other comments can stand between the two, and nothing else.
+        let below = "// underive: keep Debug\n// Printed by hand in a debugger.\n\
+                     #[derive(Debug, Clone)]\nstruct A;\n";
+        assert_eq!(kept(below), (vec!["Debug".into()], vec![]));
+        let apart = "// underive: keep Debug\n/// A.\n#[derive(Debug, Clone)]\nstruct A;\n";
+        let (kept_apart, stray) = kept(apart);
+        assert!(kept_apart.is_empty());
+        assert_eq!(stray.len(), 1);
+        assert_eq!(stray[0].0, 1);
+        assert!(
+            stray[0].1.contains("not on a derive attribute"),
+            "{stray:?}"
+        );
+    }
+
+    #[test]
+    fn a_keep_comment_at_the_end_of_the_attribute_keeps_its_derives() {
+        let one_line = "#[derive(Debug, Clone)] // underive: keep Clone\nstruct A;\n";
+        assert_eq!(kept(one_line), (vec!["Clone".into()], vec![]));
+        let many_lines = "#[derive(\n    Debug,\n    Clone,\n)] // underive: keep\nstruct A;\n";
+        assert_eq!(kept(many_lines).0, ["Debug", "Clone"]);
+        // Each attribute has its own.
+        let two = "// underive: keep\n#[derive(Debug)]\n#[derive(Clone)]\nstruct A;\n";
+        assert_eq!(kept(two), (vec!["Debug".into()], vec![]));
+    }
+
+    #[test]
+    fn a_keep_comment_that_does_nothing_is_told() {
+        let source = "\
+// underive: keep Debgu, Clone
+#[derive(Debug, Clone)] // underive: kep
+struct A;
+
+// underive: keep
+/// underive: keep is for a derive.
+// Run cargo underive: keep the output.
+fn f() {}
+";
+        let (kept, stray) = kept(source);
+        assert_eq!(kept, ["Clone"]);
+        let lines: Vec<usize> = stray.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [1, 2, 5]);
+        assert!(stray[0].1.contains("names `Debgu`"), "{stray:?}");
+        assert!(
+            stray[1].1.contains("`underive: kep` is not understood"),
+            "{stray:?}"
+        );
+        assert!(
+            stray[2].1.contains("not on a derive attribute"),
+            "{stray:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_of_a_string_is_not_a_keep_comment() {
+        let source = "\
+const TEXT: &str = \"
+// underive: keep
+#[derive(Debug)]
+// underive: kep
+\";
+// underive: keep Clone
+#[derive(Debug, Clone)]
+struct A;
+fn f() -> &'static str {
+    r#\"
+    // underive: keep
+    \"#
+}
+";
+        assert_eq!(kept(source), (vec!["Clone".into()], vec![]));
     }
 
     #[test]

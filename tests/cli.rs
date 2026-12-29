@@ -571,6 +571,235 @@ src/lib.rs:20  Shown  Debug      type does not implement `Debug`; consider addin
     assert_eq!(warnings(&copy), warned);
 }
 
+#[test]
+fn skip_and_only_choose_the_traits_that_are_checked() {
+    let copy = Copy::of("basic", "select");
+    let before = copy.read("src/lib.rs");
+    let run = copy.underive(&["--allow-dirty", "--skip", "Debug,Eq", "--skip", "Copy"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/lib.rs:10  Inner   Default
+src/lib.rs:21  Pt      Default
+src/lib.rs:27  Unused  Clone
+
+3 of 12 derives can be removed
+"
+    );
+    assert!(
+        run.stderr.starts_with("not checking Debug, Copy and Eq\n"),
+        "{}",
+        run.stderr
+    );
+
+    let only = copy.underive(&["--allow-dirty", "--only", "Clone", "--json"]);
+    assert_eq!(only.code, 1, "{}", only.stderr);
+    assert!(
+        only.stdout.contains(r#""candidates":5,"#),
+        "{}",
+        only.stdout
+    );
+    assert!(
+        only.stdout.contains(r#""traits":["Clone"],"#),
+        "{}",
+        only.stdout
+    );
+    assert_eq!(
+        only.stdout.matches(r#""file":"#).count(),
+        1,
+        "{}",
+        only.stdout
+    );
+    assert!(
+        only.stderr.starts_with("checking only Clone\n"),
+        "{}",
+        only.stderr
+    );
+
+    // A name that is not a trait is refused before anything is compiled.
+    let unknown = copy.underive(&["--allow-dirty", "--skip", "Debgu"]);
+    assert_eq!(unknown.code, 2);
+    assert!(
+        unknown
+            .stderr
+            .starts_with("error: `Debgu` is not a trait that is checked; those are Debug, Clone,"),
+        "{}",
+        unknown.stderr
+    );
+    let both = copy.underive(&["--allow-dirty", "--skip", "Debug", "--only", "Clone"]);
+    assert_eq!(both.code, 2);
+    assert!(
+        both.stderr.contains("cannot be used with"),
+        "{}",
+        both.stderr
+    );
+    assert_eq!(copy.read("src/lib.rs"), before);
+}
+
+#[test]
+fn cargo_toml_chooses_the_traits_and_the_command_line_takes_its_place() {
+    let copy = Copy::of("basic", "settings");
+    let manifest = copy.read("Cargo.toml");
+    let with = |table: &str| {
+        std::fs::write(
+            copy.path().join("Cargo.toml"),
+            format!("{manifest}\n{table}"),
+        )
+        .unwrap();
+    };
+    with("[package.metadata.underive]\nskip = [\"Debug\", \"Eq\", \"Copy\"]\n");
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stdout.ends_with("3 of 12 derives can be removed\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr
+            .starts_with("not checking Debug, Copy and Eq, as [package.metadata.underive] says\n"),
+        "{}",
+        run.stderr
+    );
+
+    let all = copy.underive(&["--allow-dirty", "--all-traits"]);
+    assert!(
+        all.stdout.ends_with("7 of 19 derives can be removed\n"),
+        "{}",
+        all.stdout
+    );
+    assert!(
+        all.stderr.starts_with("checking the workspace"),
+        "{}",
+        all.stderr
+    );
+    let only = copy.underive(&["--allow-dirty", "--only", "Debug"]);
+    assert!(
+        only.stdout.ends_with("4 of 5 derives can be removed\n"),
+        "{}",
+        only.stdout
+    );
+    assert!(
+        only.stderr.starts_with("checking only Debug\n"),
+        "{}",
+        only.stderr
+    );
+
+    for (table, error) in [
+        (
+            "skp = [\"Debug\"]",
+            "unknown field `skp`, expected `skip` or `only`",
+        ),
+        (
+            "skip = [\"Debgu\"]",
+            "`Debgu` is not a trait that is checked; those are Debug",
+        ),
+        (
+            "skip = [\"Debug\"]\nonly = [\"Eq\"]",
+            "`skip` and `only` cannot both be given",
+        ),
+    ] {
+        with(&format!("[package.metadata.underive]\n{table}\n"));
+        let run = copy.underive(&["--allow-dirty"]);
+        assert_eq!(run.code, 2, "{table}");
+        let expected = format!("error: [package.metadata.underive] in Cargo.toml: {error}");
+        assert!(run.stderr.starts_with(&expected), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_workspace_has_its_settings_in_the_workspace_table() {
+    let copy = Copy::of("workspace", "ws-settings");
+    let append = |file: &str, text: &str| {
+        let path = copy.path().join(file);
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{before}\n{text}")).unwrap();
+    };
+    append(
+        "Cargo.toml",
+        "[workspace.metadata.underive]\nonly = [\"Clone\"]\n",
+    );
+    append(
+        "shared/Cargo.toml",
+        "[package.metadata.underive]\nskip = [\"Clone\"]\n",
+    );
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+app/src/main.rs:9    Order  Clone
+core/src/lib.rs:8    Cache  Clone
+shared/src/lib.rs:5  Key    Clone
+
+3 of 3 derives can be removed
+",
+        "{}",
+        run.stderr
+    );
+    let stderr = run.stderr.replace('\\', "/");
+    assert!(
+        stderr.starts_with(
+            "warning: shared/Cargo.toml: [package.metadata.underive] is not read; the settings \
+             of a workspace are in [workspace.metadata.underive]\n\
+             checking only Clone, as [workspace.metadata.underive] says\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_keep_comment_keeps_its_derives_through_fix() {
+    let copy = Copy::of("basic", "keep");
+    let source = copy.read("src/lib.rs");
+    let unused = "#[derive(Debug, Clone)]\npub struct Unused {";
+    let point = "#[derive(Debug, Clone, Copy, PartialEq, Default)]\npub struct Pt {";
+    assert!(source.contains(unused) && source.contains(point));
+    let marked = source
+        .replace(unused, &format!("// underive: keep Clone, Hash\n{unused}"))
+        .replace(point, &point.replace(")]", ")] // underive: keep"))
+        + "\n// underive: keep\nfn nothing() {}\n";
+    std::fs::write(copy.path().join("src/lib.rs"), &marked).unwrap();
+
+    let run = copy.underive(&["--fix", "--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/lib.rs:7   Id      Debug
+src/lib.rs:10  Inner   Default
+src/lib.rs:15  Outer   Debug
+src/lib.rs:28  Unused  Debug
+
+removed 4 of 13 derives
+"
+    );
+    let stderr = run.stderr.replace('\\', "/");
+    assert!(
+        stderr.starts_with(
+            "warning: src/lib.rs:27: the keep comment names `Hash`, which this attribute does \
+             not derive\n\
+             warning: src/lib.rs:51: this keep comment is not on a derive attribute; write it \
+             on the line above `#[derive(...)]` or at the end of that line\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n6 derives have a keep comment\n"),
+        "{stderr}"
+    );
+    let fixed = copy.read("src/lib.rs");
+    assert!(
+        fixed.contains("// underive: keep Clone, Hash\n#[derive(Clone)]\npub struct Unused {"),
+        "{fixed}"
+    );
+    assert!(
+        fixed.contains(&point.replace(")]", ")] // underive: keep")),
+        "{fixed}"
+    );
+}
+
 /// Puts a doc test at the top of the fixture's library.
 fn with_doc_test(copy: &Copy, lines: &[&str]) -> String {
     let mut source = String::from("//! ```\n");

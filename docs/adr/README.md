@@ -32,3 +32,4 @@ The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
 | [0006](0006-compile-in-more-than-one-check-configuration.md) | Compile with the default features and with all features | Accepted |
 | [0007](0007-compile-the-doc-tests-without-running-them.md) | Compile the doc tests when a derive they can use is removed, without running them | Accepted |
 | [0008](0008-a-new-warning-keeps-a-derive.md) | A derive is used when the workspace compiles without it only with a new warning | Accepted |
+| [0009](0009-choose-traits-and-keep-derives.md) | The traits to check are chosen per run, and a comment keeps a derive | Proposed |

@@ -7,6 +7,7 @@ mod edit;
 mod imports;
 mod report;
 mod scan;
+mod select;
 mod solve;
 #[cfg(test)]
 mod testutil;
@@ -19,6 +20,7 @@ use std::process::{Command, ExitCode, Stdio};
 use clap::Parser;
 
 use crate::check::{Check, Outcome, Source};
+use crate::select::Selection;
 use crate::solve::{Round, Step};
 use crate::workspace::{Build, BuildError, Candidate, DeriveId, Tree, Workspace};
 
@@ -60,6 +62,20 @@ struct Args {
     /// (`rustup target add`). May be given more than once.
     #[arg(long, value_name = "TRIPLE")]
     target: Vec<String>,
+
+    /// Leave the derives of these traits alone, such as Debug,Eq,Copy. May be given more
+    /// than once. Takes the place of what Cargo.toml says.
+    #[arg(long, value_name = "TRAITS", conflicts_with = "only")]
+    skip: Vec<String>,
+
+    /// Check the derives of these traits and no others, such as Serialize,Deserialize. May
+    /// be given more than once. Takes the place of what Cargo.toml says.
+    #[arg(long, value_name = "TRAITS")]
+    only: Vec<String>,
+
+    /// Check the derives of every trait, whatever Cargo.toml says.
+    #[arg(long, conflicts_with_all = ["skip", "only"])]
+    all_traits: bool,
 
     /// Print the result as JSON.
     #[arg(long)]
@@ -129,6 +145,27 @@ fn run(args: &Args) -> Result<bool, String> {
     for (path, why) in &workspace.skipped {
         eprintln!("warning: skipped {}: {why}", path.display());
     }
+    for (place, why) in &workspace.stray {
+        eprintln!("warning: {place}: {why}");
+    }
+    // The command line takes the place of `Cargo.toml` as a whole (ADR-0009).
+    let selection = if args.all_traits {
+        Selection::all()
+    } else if !args.skip.is_empty() || !args.only.is_empty() {
+        Selection::new(&args.skip, &args.only)?
+    } else if let Some((table, settings)) = &workspace.settings {
+        Selection::new(&settings.skip, &settings.only)
+            .map_err(|why| format!("[{table}] in Cargo.toml: {why}"))?
+    } else {
+        Selection::all()
+    };
+    if let Some(asked) = selection.asked() {
+        let from_file = args.skip.is_empty() && args.only.is_empty();
+        match &workspace.settings {
+            Some((table, _)) if from_file => note(format!("{asked}, as [{table}] says")),
+            _ => note(asked.to_owned()),
+        }
+    }
     if !args.allow_dirty {
         require_clean_tree(&workspace.root)?;
     }
@@ -164,6 +201,7 @@ fn run(args: &Args) -> Result<bool, String> {
         ));
     }
     let mut candidates = workspace.candidates(&baseline.seen);
+    candidates.retain(|c| selection.includes(c.tr));
     // A doc test can use a derive on a public type of a library, and `cargo check` does
     // not compile doc tests (ADR-0007).
     let mut doc_tests = None;
@@ -187,6 +225,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let empty = report::Result {
         workspace_root: &workspace.root,
         configurations: &configurations,
+        traits: selection.names(),
         candidates: candidates.len(),
         rounds: 0,
         fixed: args.fix,
@@ -211,6 +250,16 @@ fn run(args: &Args) -> Result<bool, String> {
         files.len(),
         plural(files.len())
     ));
+
+    let kept = workspace.kept_by_comment();
+    if kept > 0 {
+        let derives = if kept == 1 {
+            "derive has"
+        } else {
+            "derives have"
+        };
+        note(format!("{kept} {derives} a keep comment"));
+    }
 
     // Paths are shown from the current directory when the workspace is under it.
     let base = workspace::resolved(&here).unwrap_or(here);
