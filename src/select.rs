@@ -1,4 +1,4 @@
-//! Which traits a run checks (ADR-0009).
+//! Which traits a run checks (ADR-0009), and what `Cargo.toml` says about a run.
 
 use std::collections::BTreeSet;
 
@@ -12,9 +12,12 @@ use crate::scan::Trait;
 /// [workspace.metadata.underive]
 /// skip = ["Debug", "Eq", "Copy"]
 /// clippy = true
+/// targets = ["x86_64-pc-windows-msvc"]
+/// features = [["tls", "json"]]
+/// no-default-features = true
 /// ```
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Settings {
     #[serde(default)]
     pub skip: Vec<String>,
@@ -23,6 +26,16 @@ pub struct Settings {
     /// Compile with clippy (ADR-0010).
     #[serde(default)]
     pub clippy: bool,
+    /// One more check configuration for each list of features, as `--features` adds
+    /// (ADR-0011).
+    #[serde(default)]
+    pub features: Vec<Vec<String>>,
+    /// One more check configuration without the default features.
+    #[serde(default)]
+    pub no_default_features: bool,
+    /// The platforms to compile for as well, as `--target` adds.
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 
 /// The traits whose derives are candidates.
@@ -170,6 +183,18 @@ mod tests {
         assert!(settings.only.is_empty() && !settings.clippy);
         let clippy: Settings = serde_json::from_value(serde_json::json!({"clippy": true})).unwrap();
         assert!(clippy.clippy && clippy.skip.is_empty());
+        let configurations: Settings = serde_json::from_value(serde_json::json!({
+            "features": [["tls", "json"], ["std"]],
+            "no-default-features": true,
+            "targets": ["x86_64-pc-windows-msvc"],
+        }))
+        .unwrap();
+        assert_eq!(configurations.features, [vec!["tls", "json"], vec!["std"]]);
+        assert!(configurations.no_default_features);
+        assert_eq!(configurations.targets, ["x86_64-pc-windows-msvc"]);
+        // One list of features is one compile, so a list of names alone is refused.
+        let flat = serde_json::from_value::<Settings>(serde_json::json!({"features": ["tls"]}));
+        assert!(flat.is_err());
         let unknown = serde_json::from_value::<Settings>(serde_json::json!({"skp": ["Debug"]}));
         assert!(
             unknown

@@ -51,4 +51,4 @@ It also kept the report out of CI. The exit code is 1 while anything is unused, 
 
 ## Open questions
 
-- Whether the check configurations belong in the table too, so that CI and a local run compile the same.
+- Whether the check configurations belong in the table too, so that CI and a local run compile the same. Answered by ADR-0011: they do.

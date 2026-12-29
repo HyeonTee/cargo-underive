@@ -186,6 +186,8 @@ fn run(args: &Args) -> Result<bool, String> {
                 .to_owned(),
         );
     }
+    // The first compile of a workspace can take minutes, with nothing else to show.
+    check::show_progress(!args.quiet);
     note(if clippy {
         "checking the workspace as it is, with clippy".to_owned()
     } else {
@@ -196,11 +198,21 @@ fn run(args: &Args) -> Result<bool, String> {
         clippy,
         ..Check::new(&workspace.root)
     };
-    let request = configure::Request {
+    // The command line adds to what `Cargo.toml` asks for: one more compile can only keep
+    // a derive (ADR-0011).
+    let mut request = configure::Request {
         features: args.features.clone(),
         no_default_features: args.no_default_features,
         targets: args.target.clone(),
     };
+    if let Some((_, settings)) = &workspace.settings {
+        let listed = settings.features.iter().map(|features| features.join(","));
+        request.features.splice(0..0, listed);
+        request.no_default_features |= settings.no_default_features;
+        request
+            .targets
+            .splice(0..0, settings.targets.iter().cloned());
+    }
     let baseline = configure::baseline(&workspace, &check, &request).map_err(|e| {
         if check::interrupted() {
             "interrupted; the source files were not changed".to_owned()
@@ -241,6 +253,7 @@ fn run(args: &Args) -> Result<bool, String> {
             }
         }
     }
+    check::show_progress(false);
     let empty = report::Result {
         workspace_root: &workspace.root,
         configurations: &configurations,

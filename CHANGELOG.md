@@ -2,6 +2,12 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- The check configurations of a workspace can be written in `Cargo.toml`, as `targets`, `features` and `no-default-features` in `[workspace.metadata.underive]`, so that a run does not depend on someone remembering `--target`. The command line adds to the table.
+- With `--clippy`, two more lints of clippy are read: `derive_partial_eq_without_eq` and `needless_pass_by_value`. The result was right before, and took many more compiles: 187 rounds where it is 12 now, in a workspace with the pedantic and the nursery lints on.
+- While the unchanged workspace is compiled, a line every ten seconds says how far cargo is. The first compile of a workspace builds every dependency, and nothing was printed while it did.
+
 ## 0.7.0 (2026-12-29)
 
 - `--clippy` compiles with `cargo clippy` in place of `cargo check`, so that a derive is also kept when the workspace compiles without it only with a new warning of clippy, and `--fix` leaves a workspace that still passes `cargo clippy -- -D warnings`. That happened with `Copy` on a type whose `to_*` or `as_*` method takes `self` by value (`wrong_self_convention`). `clippy = true` in the `underive` table of `Cargo.toml` asks for the same. The JSON says whether clippy was used, in `clippy`.

@@ -271,6 +271,61 @@ fn a_requested_configuration_must_compile() {
 }
 
 #[test]
+fn cargo_toml_adds_check_configurations_and_the_command_line_adds_more() {
+    let copy = Copy::of("features", "features-table");
+    let manifest = copy.read("Cargo.toml");
+    let with = |table: &str| {
+        let text = format!("{manifest}\n[package.metadata.underive]\n{table}\n");
+        std::fs::write(copy.path().join("Cargo.toml"), text).unwrap();
+    };
+    with("no-default-features = true");
+    let run = copy.underive(&["--allow-dirty", "--features", "extra"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "compiling with default features, and with all features, and with no default \
+             features, and with features extra\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.ends_with("5 of 9 derives can be removed\n"),
+        "{}",
+        run.stdout
+    );
+    // The feature can be in the table as well, and is then compiled once.
+    with("features = [[\"extra\"]]\nno-default-features = true");
+    let both = copy.underive(&["--allow-dirty", "--features", "extra"]);
+    assert_eq!(both.stderr, run.stderr);
+
+    // A configuration of the table must compile, as one of the command line must.
+    with("features = [[\"nothing-by-this-name\"]]");
+    let missing = copy.underive(&["--allow-dirty"]);
+    assert_eq!(missing.code, 2);
+    assert!(
+        missing
+            .stderr
+            .contains("does not compile as it is with features nothing-by-this-name"),
+        "{}",
+        missing.stderr
+    );
+
+    // One list is one compile: names alone are not a list of lists.
+    with("features = [\"extra\"]");
+    let flat = copy.underive(&["--allow-dirty"]);
+    assert_eq!(flat.code, 2);
+    assert!(
+        flat.stderr.starts_with(
+            "error: [package.metadata.underive] in Cargo.toml: invalid type: string \"extra\", \
+             expected a sequence"
+        ),
+        "{}",
+        flat.stderr
+    );
+}
+
+#[test]
 fn json_is_the_only_thing_on_standard_output() {
     let copy = Copy::of("features", "json");
     let before = copy.read("src/lib.rs");
@@ -378,6 +433,27 @@ pub fn copy(plain: &Plain) -> Plain {{
     );
     assert!(both.stdout.contains("Plain  Hash\n"), "{}", both.stdout);
     assert!(!both.stdout.contains("Clone"), "{}", both.stdout);
+
+    // The same from Cargo.toml, so that nobody has to remember the flag.
+    let manifest = copy.read("Cargo.toml");
+    let table = format!("[package.metadata.underive]\ntargets = [\"{target}\"]\n");
+    std::fs::write(
+        copy.path().join("Cargo.toml"),
+        format!("{manifest}\n{table}"),
+    )
+    .unwrap();
+    let from_table = copy.underive(&["--allow-dirty"]);
+    assert_eq!(from_table.code, 1, "{}", from_table.stderr);
+    assert_eq!(from_table.stdout, both.stdout);
+    // Naming it again on the command line adds nothing.
+    let twice = copy.underive(&["--allow-dirty", "--target", target]);
+    assert!(
+        twice.stderr.contains(&format!(
+            "compiling with default features, and with default features for {target}\n"
+        )),
+        "{}",
+        twice.stderr
+    );
 }
 
 #[test]
@@ -689,7 +765,8 @@ fn cargo_toml_chooses_the_traits_and_the_command_line_takes_its_place() {
     for (table, error) in [
         (
             "skp = [\"Debug\"]",
-            "unknown field `skp`, expected one of `skip`, `only`, `clippy`",
+            "unknown field `skp`, expected one of `skip`, `only`, `clippy`, `features`, \
+             `no-default-features`, `targets`",
         ),
         (
             "skip = [\"Debgu\"]",
@@ -816,10 +893,12 @@ fn clippy_keeps_a_derive_that_only_clippy_asks_for() {
     assert_eq!(
         plain.stdout,
         "\
-src/lib.rs:6   Px     Clone, Copy
-src/lib.rs:16  Label  Clone
+src/lib.rs:7   Px     Clone, Copy
+src/lib.rs:17  Label  Clone
+src/lib.rs:22  Unit   Eq
+src/lib.rs:27  Mark   Clone, Copy
 
-3 of 4 derives can be removed
+6 of 8 derives can be removed
 "
     );
     if !clippy_is_installed() {
@@ -835,17 +914,23 @@ src/lib.rs:16  Label  Clone
         assert!(
             run.stdout.starts_with(
                 "\
-src/lib.rs:16  Label  Clone
+src/lib.rs:17  Label  Clone
 
-1 of 4 derives can be removed
+1 of 8 derives can be removed
 
-2 derives are kept because the compiler warns without them:
-src/lib.rs:6  Px  Clone, Copy  "
+5 derives are kept because the compiler warns without them:
+src/lib.rs:7   Px    Clone, Copy  "
             ),
             "{}\n{}",
             run.stdout,
             run.stderr
         );
+        for kept in [
+            "src/lib.rs:22  Unit  Eq   ",
+            "src/lib.rs:27  Mark  Clone, Copy  ",
+        ] {
+            assert!(run.stdout.contains(kept), "{}", run.stdout);
+        }
         assert!(
             run.stderr
                 .starts_with("checking the workspace as it is, with clippy\n"),
@@ -865,10 +950,14 @@ src/lib.rs:6  Px  Clone, Copy  "
     // After `--fix`, clippy has nothing to say.
     let fixed = copy.underive(&["--fix", "--allow-dirty", "--quiet"]);
     assert_eq!(fixed.code, 0, "{}", fixed.stderr);
-    assert!(
-        copy.read("src/lib.rs")
-            .contains("#[derive(Clone, Copy)]\npub(crate) struct Px(u32);"),
-    );
+    let source = copy.read("src/lib.rs");
+    for kept in [
+        "#[derive(Clone, Copy)]\npub(crate) struct Px(u32);",
+        "#[derive(PartialEq, Eq)]\npub struct Unit(pub u8);",
+        "#[derive(Clone, Copy)]\nstruct Mark(u8);",
+    ] {
+        assert!(source.contains(kept), "{source}");
+    }
     let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .current_dir(copy.path())
         .env_remove("RUSTFLAGS")

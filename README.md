@@ -123,6 +123,17 @@ A workspace with features is compiled twice in each round: with the default feat
 
 Code for another platform is not compiled, so a derive that only `#[cfg(windows)]` code uses is reported when you run it on Linux. If the workspace has such code, name the platforms: `cargo underive --target x86_64-pc-windows-msvc`. The target has to be installed (`rustup target add`).
 
+What a workspace needs can be written in `Cargo.toml`, so that nobody has to remember the flags:
+
+```toml
+[workspace.metadata.underive]
+targets = ["x86_64-pc-windows-msvc"]
+features = [["tls", "json"]]
+no-default-features = true
+```
+
+Each list in `features` is one more compile, as each `--features` is. The command line adds to the table.
+
 It leaves alone what those compiles cannot answer for:
 
 - code under a `#[cfg(...)]` that asks for more than `test` and features, such as `#[cfg(windows)]` or `#[cfg(not(feature = "std"))]`, and files that are not part of any target;

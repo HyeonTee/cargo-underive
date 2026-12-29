@@ -28,5 +28,5 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `imports` | Imports left unused by a removed derive, in a crate where warnings are errors (ADR-0005). It compiles only with the lints capped |
 | `third-party` | A derive that is out of scope and what it needs |
 | `warnings` | Derives without which the crate compiles with a new warning: a clone of a reference, a field only a derive reads, a lint the crate turned on; a warning that was there before (ADR-0008) |
-| `clippy` | A derive without which only clippy warns: unused here, and kept by a search with `--clippy` (ADR-0010) |
+| `clippy` | Derives without which only clippy warns (a method that takes `self`, `Eq` next to `PartialEq`, an argument by value): unused here, and kept by a search with `--clippy` (ADR-0010) |
 | `doc-tests` | Derives that only a doc test uses; doc tests that are not run, ignored, or fail when they are not run (ADR-0007) |

@@ -50,7 +50,7 @@ _Avoid_: suppressed, ignored
 ## The search
 
 **Check configuration**:
-One way of compiling the workspace: a choice of features and the platform to compile for. A derive is unused only if it is unused in all of them.
+One way of compiling the workspace: a choice of features and the platform to compile for. A derive is unused only if it is unused in all of them. The default features and all features are compiled without being asked for; the command line and the `underive` table of `Cargo.toml` add more.
 _Avoid_: profile, build
 
 **In reach of the doc tests**:

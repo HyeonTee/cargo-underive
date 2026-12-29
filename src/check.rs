@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -272,8 +273,53 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
+/// Set while a compile that takes long should say that it is still going.
+static PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// How long a compile is quiet before it says how far it is, and between two such lines.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// Turns the progress lines on or off. They are for the compiles of the unchanged
+/// workspace: the first one of a workspace builds every dependency, and nothing else is
+/// printed while it does.
+pub fn show_progress(on: bool) {
+    PROGRESS.store(on, Ordering::SeqCst);
+}
+
+/// The crate that a status line of cargo is about: `serde v1.0.230` for
+/// `   Compiling serde v1.0.230` and for `    Checking app v0.1.0 (/path/to/app)`. The line
+/// can come with colours.
+fn crate_in_status(line: &str) -> Option<String> {
+    // A colour is an escape character and what follows it up to a letter.
+    let mut plain = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    let plain = plain.trim();
+    let name = plain
+        .strip_prefix("Compiling ")
+        .or_else(|| plain.strip_prefix("Checking "))?;
+    Some(name.split(" (").next().unwrap_or(name).to_owned())
+}
+
+/// What is said while a compile goes on.
+fn progress_line(elapsed: Duration, crates: usize, last: &str) -> String {
+    let seconds = elapsed.as_secs();
+    if crates == 0 {
+        return format!("  still compiling after {seconds} seconds");
+    }
+    let plural = if crates == 1 { "crate" } else { "crates" };
+    format!("  still compiling after {seconds} seconds: {crates} {plural} so far, now {last}")
+}
+
 /// Runs the command to its end and returns what it printed, as `Command::output` does,
-/// but keeps the child where [`interrupt`] finds it.
+/// but keeps the child where [`interrupt`] finds it, and says how far it is when it takes
+/// long ([`show_progress`]).
 fn output_of(command: &mut Command) -> std::io::Result<Output> {
     fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -281,6 +327,27 @@ fn output_of(command: &mut Command) -> std::io::Result<Output> {
             let _ = pipe.read_to_end(&mut bytes);
         }
         bytes
+    }
+    // As `read_all`, and counts the crates cargo says it compiles.
+    fn read_status(pipe: Option<impl Read>, seen: &Mutex<(usize, String)>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let Some(pipe) = pipe else {
+            return bytes;
+        };
+        let mut pipe = BufReader::new(pipe);
+        loop {
+            let from = bytes.len();
+            match pipe.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => return bytes,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&bytes[from..]);
+            if let Some(name) = crate_in_status(&line) {
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.0 += 1;
+                seen.1 = name;
+            }
+        }
     }
     let mut child = command
         .stdout(Stdio::piped())
@@ -295,9 +362,27 @@ fn output_of(command: &mut Command) -> std::io::Result<Output> {
     }
     // Both pipes are read at once: a child that fills one while the other is being read
     // would wait forever.
+    let started = Instant::now();
+    let seen = Mutex::new((0, String::new()));
+    let ended = AtomicBool::new(false);
     let (stdout, stderr) = std::thread::scope(|scope| {
-        let stderr = scope.spawn(|| read_all(stderr));
-        (read_all(stdout), stderr.join().unwrap_or_default())
+        let stderr = scope.spawn(|| read_status(stderr, &seen));
+        scope.spawn(|| {
+            let mut next = PROGRESS_EVERY;
+            while !ended.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                if started.elapsed() >= next {
+                    next += PROGRESS_EVERY;
+                    if PROGRESS.load(Ordering::SeqCst) {
+                        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                        eprintln!("{}", progress_line(started.elapsed(), seen.0, &seen.1));
+                    }
+                }
+            }
+        });
+        let read = (read_all(stdout), stderr.join().unwrap_or_default());
+        ended.store(true, Ordering::SeqCst);
+        read
     });
     let child = running().remove(&id);
     let status = child.expect("the child was stored above").wait()?;
@@ -833,6 +918,45 @@ failures:
         let (errors, _) = parse_doc_tests(stdout);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].message, "a doc test does not compile");
+    }
+
+    #[test]
+    fn the_crate_of_a_status_line_is_read_with_and_without_colours() {
+        let name = |line: &str| crate_in_status(line);
+        assert_eq!(
+            name("   Compiling serde v1.0.230\n").as_deref(),
+            Some("serde v1.0.230")
+        );
+        assert_eq!(
+            name("    Checking app v0.1.0 (/path/to/app)\n").as_deref(),
+            Some("app v0.1.0")
+        );
+        assert_eq!(
+            name("\u{1b}[1m\u{1b}[92m   Compiling\u{1b}[0m syn v3.0.10\r\n").as_deref(),
+            Some("syn v3.0.10")
+        );
+        assert_eq!(
+            crate_in_status("    Finished `dev` profile in 2.10s\n"),
+            None
+        );
+        assert_eq!(crate_in_status("warning: unused variable: `x`\n"), None);
+        assert_eq!(crate_in_status("\n"), None);
+    }
+
+    #[test]
+    fn a_long_compile_says_how_far_it_is() {
+        assert_eq!(
+            progress_line(Duration::from_secs(20), 85, "regex v1.12.0"),
+            "  still compiling after 20 seconds: 85 crates so far, now regex v1.12.0"
+        );
+        assert_eq!(
+            progress_line(Duration::from_millis(10_400), 1, "app v0.1.0"),
+            "  still compiling after 10 seconds: 1 crate so far, now app v0.1.0"
+        );
+        assert_eq!(
+            progress_line(Duration::from_secs(10), 0, ""),
+            "  still compiling after 10 seconds"
+        );
     }
 
     #[test]

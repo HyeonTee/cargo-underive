@@ -158,6 +158,10 @@ pub fn attribute(diagnostic: &Diagnostic) -> Vec<Need> {
 /// block: the type's name and a backquote follow.
 pub const IN_AN_IMPL_OF: &str = "in an impl of `";
 
+/// The start of the note that the search adds to a new warning that is on a derive
+/// attribute: the name of the type that has the attribute and a backquote follow.
+pub const ON_A_DERIVE_OF: &str = "on a derive of `";
+
 /// The needs of a warning that is about a type, and not about a use of it (ADR-0008).
 /// Such a warning shows the type by where it is:
 ///
@@ -171,19 +175,44 @@ pub const IN_AN_IMPL_OF: &str = "in an impl of `";
 /// that read the field or built the type is gone. That can be any but `Clone` and `Debug`,
 /// which the compiler does not count as a use, and `Copy` and `Eq`, which have no code.
 fn of_warning(diagnostic: &Diagnostic) -> Vec<Need> {
-    // clippy accepts `to_*`, `as_*` and the like with `self` by value for a type that is
-    // `Copy`. It names the method, so the type is the one the search has added (ADR-0010).
-    if diagnostic.code() == Some("clippy::wrong_self_convention") {
-        return diagnostic
-            .children
-            .iter()
-            .flat_map(|note| captures(&note.message, &[IN_AN_IMPL_OF, "`"]))
+    // The lints of clippy that are about one derive (ADR-0010). The first two do not name
+    // the type, which is then the one the search has added in a note.
+    let primary = diagnostic.spans.iter().find(|span| span.is_primary);
+    let noted = |start: &str, tr: Trait, defined_in: Option<PathBuf>| -> Vec<Need> {
+        let notes = diagnostic.children.iter();
+        notes
+            .flat_map(|note| captures(&note.message, &[start, "`"]))
             .map(|c| Need {
                 type_name: c[0].to_owned(),
-                tr: Trait::Copy,
-                defined_in: None,
+                tr,
+                defined_in: defined_in.clone(),
             })
-            .collect();
+            .collect()
+    };
+    match diagnostic.code() {
+        // `to_*`, `as_*` and the like may take `self` by value when the type is `Copy`.
+        Some("clippy::wrong_self_convention") => {
+            return noted(IN_AN_IMPL_OF, Trait::Copy, None);
+        }
+        // `PartialEq` is derived and `Eq` could be: the span is on the derive.
+        Some("clippy::derive_partial_eq_without_eq") => {
+            let file = primary.map(|span| span.file_name.clone());
+            return noted(ON_A_DERIVE_OF, Trait::Eq, file);
+        }
+        // An argument that is not consumed may be passed by value when its type is
+        // `Copy`: the span is on the type of the argument.
+        Some("clippy::needless_pass_by_value") => {
+            let texts = primary.into_iter().flat_map(|span| &span.text);
+            return texts
+                .flat_map(|text| identifiers(text.highlighted()))
+                .map(|name| Need {
+                    type_name: name.to_owned(),
+                    tr: Trait::Copy,
+                    defined_in: None,
+                })
+                .collect();
+        }
+        _ => {}
     }
     let dead_code = diagnostic.code() == Some("dead_code");
     let mut types: BTreeSet<(String, Option<PathBuf>)> = BTreeSet::new();
@@ -670,9 +699,52 @@ mod tests {
         assert_eq!(pairs(&attribute(&convention)), [("Outcome", Trait::Copy)]);
         // The note alone says nothing about another lint.
         convention.code = Some(crate::check::Code {
-            code: "clippy::needless_pass_by_value".into(),
+            code: "clippy::too_many_lines".into(),
         });
         assert!(attribute(&convention).is_empty());
+    }
+
+    #[test]
+    fn a_missing_eq_is_about_the_type_of_the_derive_it_is_on() {
+        let mut missing = warning(
+            "clippy::derive_partial_eq_without_eq",
+            "you are deriving `PartialEq` and can implement `Eq`",
+        );
+        let mut on_the_derive = span(
+            "/w/src/lib.rs",
+            None,
+            "#[derive(Debug, PartialEq)]",
+            "PartialEq",
+        );
+        on_the_derive.is_primary = true;
+        missing.spans.push(on_the_derive);
+        assert!(attribute(&missing).is_empty());
+        missing
+            .children
+            .push(diagnostic(&format!("{ON_A_DERIVE_OF}Unit`")));
+        let needs = attribute(&missing);
+        assert_eq!(pairs(&needs), [("Unit", Trait::Eq)]);
+        assert_eq!(needs[0].defined_in, Some("/w/src/lib.rs".into()));
+    }
+
+    #[test]
+    fn an_argument_that_is_not_consumed_is_about_copy_on_its_type() {
+        let mut by_value = warning(
+            "clippy::needless_pass_by_value",
+            "this argument is passed by value, but not consumed in the function body",
+        );
+        let mut on_the_type = span(
+            "/w/src/lib.rs",
+            None,
+            "fn shown(mark: Option<Mark>) -> u8 {",
+            "Option<Mark>",
+        );
+        on_the_type.is_primary = true;
+        by_value.spans.push(on_the_type);
+        assert_eq!(
+            pairs(&attribute(&by_value)),
+            [("Option", Trait::Copy), ("Mark", Trait::Copy)]
+        );
     }
 
     #[test]

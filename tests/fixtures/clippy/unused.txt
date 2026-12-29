@@ -1,3 +1,6 @@
 src/lib.rs Px Clone
 src/lib.rs Px Copy
 src/lib.rs Label Clone
+src/lib.rs Unit Eq
+src/lib.rs Mark Clone
+src/lib.rs Mark Copy

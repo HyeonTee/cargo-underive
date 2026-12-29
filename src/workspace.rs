@@ -352,10 +352,12 @@ fn rust_files(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(), Works
     Ok(())
 }
 
-/// Adds to each warning the type whose `impl` block it is in, as a note the attribution
-/// reads ([`attribute::IN_AN_IMPL_OF`]). A lint on a method names the method, and the derive
-/// it is about is one of the type's. The files are read as they are now, with the derives
-/// of this round removed, since that is what the lines of the warnings count in.
+/// Adds to each warning the type whose `impl` block it is in, and the type whose derive
+/// attribute it is on, as notes the attribution reads ([`attribute::IN_AN_IMPL_OF`],
+/// [`attribute::ON_A_DERIVE_OF`]). A lint on a method names the method, one on a derive
+/// names the trait, and the derive either is about is one of that type's. The files are
+/// read as they are now, with the derives of this round removed, since that is what the
+/// lines of the warnings count in.
 fn say_where(warnings: &mut [Diagnostic]) {
     let mut sources: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     for warning in warnings {
@@ -365,17 +367,27 @@ fn say_where(warnings: &mut [Diagnostic]) {
         let source = sources
             .entry(span.file_name.clone())
             .or_insert_with(|| std::fs::read_to_string(&span.file_name).ok());
-        let name = source
-            .as_deref()
-            .and_then(|source| scan::impl_type_at(source, span.line_start));
-        if let Some(name) = name {
-            warning.children.push(Diagnostic {
-                message: format!("{}{name}`", attribute::IN_AN_IMPL_OF),
-                code: None,
-                level: "note".to_owned(),
-                spans: Vec::new(),
-                children: Vec::new(),
-            });
+        let Some(source) = source.as_deref() else {
+            continue;
+        };
+        let line = span.line_start;
+        let notes = [
+            (attribute::IN_AN_IMPL_OF, scan::impl_type_at(source, line)),
+            (
+                attribute::ON_A_DERIVE_OF,
+                scan::derive_type_at(source, line),
+            ),
+        ];
+        for (start, name) in notes {
+            if let Some(name) = name {
+                warning.children.push(Diagnostic {
+                    message: format!("{start}{name}`"),
+                    code: None,
+                    level: "note".to_owned(),
+                    spans: Vec::new(),
+                    children: Vec::new(),
+                });
+            }
         }
     }
 }

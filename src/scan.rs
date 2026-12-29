@@ -299,6 +299,21 @@ pub fn impl_type_at(source: &str, line: usize) -> Option<String> {
     finder.found.map(|(_, name)| name)
 }
 
+/// The name of the type that has a derive attribute on `line`. The lines are counted
+/// from 1.
+pub fn derive_type_at(source: &str, line: usize) -> Option<String> {
+    let scanned = scan_file(source).ok()?;
+    let on_the_line = |attr: &DeriveAttr| {
+        let last = source[..attr.span.end].matches('\n').count() + 1;
+        (attr.line..=last).contains(&line)
+    };
+    scanned
+        .types
+        .into_iter()
+        .find(|decl| decl.derive_attrs.iter().any(on_the_line))
+        .map(|decl| decl.name)
+}
+
 /// The lines that start inside a literal, such as the second line of a string.
 fn lines_in_literals(source: &str) -> BTreeSet<usize> {
     fn walk(tokens: proc_macro2::TokenStream, lines: &mut BTreeSet<usize>) {
@@ -707,6 +722,26 @@ fn free() {}
         assert_eq!(impl_type_at(source, 1), None);
         assert_eq!(impl_type_at(source, 14), None);
         assert_eq!(impl_type_at("not rust {", 1), None);
+    }
+
+    #[test]
+    fn the_derive_attribute_on_a_line_names_its_type() {
+        let source = "\
+/// A.
+#[derive(Debug)]
+#[derive(
+    Clone,
+    PartialEq,
+)]
+struct A;
+#[derive(Hash)] struct B;
+";
+        assert_eq!(derive_type_at(source, 2).as_deref(), Some("A"));
+        assert_eq!(derive_type_at(source, 5).as_deref(), Some("A"));
+        assert_eq!(derive_type_at(source, 6).as_deref(), Some("A"));
+        assert_eq!(derive_type_at(source, 8).as_deref(), Some("B"));
+        assert_eq!(derive_type_at(source, 1), None);
+        assert_eq!(derive_type_at(source, 7), None);
     }
 
     #[test]
