@@ -1,13 +1,24 @@
 name: Release
 
-# Publishes the crate to crates.io when a version tag such as `v0.1.0` is pushed.
+# Publishes the crate to crates.io when a version tag such as `v0.1.0` is pushed, then makes
+# a GitHub release for the tag and attaches a binary for each platform, which is what
+# `cargo binstall cargo-underive` downloads.
 #
 # crates.io trusts this workflow directly (Trusted Publishing), so the repository holds no
 # crates.io token. The crate must be published by hand once before crates.io lets a workflow
 # be registered for it; from then on a tag is enough.
+#
+# Run by hand with a tag, it publishes nothing to crates.io: it makes the GitHub release of
+# that tag and its binaries, for a version that was published before or whose binaries failed.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing version tag, such as v0.5.0
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,10 +29,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The tag is only ever read from this variable in a script, never written into one.
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   publish:
     name: Publish to crates.io
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -42,3 +56,85 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    name: GitHub release
+    needs: publish
+    # Also after a run by hand, where publishing is skipped.
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # makes the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: the tag must be a version
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not a version tag"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: make the release, with the changelog of the version as its text
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "the release $TAG is there already"
+            exit 0
+          fi
+          awk -v version="${TAG#v}" '
+            index($0, "## " version " ") == 1 { inside = 1; next }
+            /^## / { inside = 0 }
+            inside
+          ' CHANGELOG.md > notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+
+  binaries:
+    name: Binary for ${{ matrix.target }}
+    needs: github-release
+    if: ${{ !cancelled() && needs.github-release.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: write # attaches the binary to the release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linked against musl, so that the binary does not depend on the C library of
+          # the machine it was built on. cargo-binstall takes it on a glibc system too.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      # The name and the directory inside are the ones cargo-binstall looks for when a
+      # crate says nothing about its binaries, so the published crate needs no metadata.
+      - name: pack the binary
+        run: |
+          name="cargo-underive-$TARGET-$TAG"
+          mkdir "$name"
+          binary="target/$TARGET/release/cargo-underive"
+          if [ -f "$binary.exe" ]; then binary="$binary.exe"; fi
+          cp "$binary" README.md LICENSE-APACHE LICENSE-MIT "$name/"
+          tar -czf "$name.tgz" "$name"
+          echo "ARCHIVE=$name.tgz" >> "$GITHUB_ENV"
+      - run: gh release upload "$TAG" "$ARCHIVE" --clobber
+

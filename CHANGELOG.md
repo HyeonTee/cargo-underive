@@ -7,6 +7,7 @@ Notable changes to cargo-underive. It follows [Semantic Versioning](https://semv
 - `--skip <TRAITS>` leaves the derives of those traits alone, and `--only <TRAITS>` checks those and no others: `cargo underive --skip Debug,Eq,Copy`. The same can be written in `Cargo.toml`, as `skip` or `only` in `[workspace.metadata.underive]`, or in `[package.metadata.underive]` for a package that is not in a workspace. The command line takes the place of the table, and `--all-traits` checks every trait whatever the table says.
 - A comment on a derive attribute keeps its derives: `// underive: keep` for all of them, `// underive: keep Debug, Clone` for the ones it names. It is on the line above the attribute or at the end of it. A keep comment that does nothing is reported as a warning.
 - The JSON has the traits that were checked, in `traits`.
+- A release has a prebuilt binary for Linux (x86_64 and aarch64, linked against musl), macOS (x86_64 and aarch64) and Windows (x86_64), so `cargo binstall cargo-underive` installs without compiling.
 
 ## 0.5.0 (2026-12-29)
 
