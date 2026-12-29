@@ -4,6 +4,7 @@ Notable changes to cargo-underive. It follows [Semantic Versioning](https://semv
 
 ## Unreleased
 
+- A derive that only a doc test uses is no longer reported as unused. `cargo check` does not compile doc tests, so `--fix` could leave a workspace whose `cargo test` fails: in a crate with `publish = false`, on a `pub` type of its library. The doc tests are now compiled, and not run, whenever such a derive is removed. That builds the libraries once before the search; a published library and a package of binaries are searched as before. If the doc tests do not compile as they are, the derives on the public types of libraries are left alone, with a warning.
 - The source files are put back when the process is asked to end with SIGTERM or SIGHUP, as they already were after Ctrl-C: when a CI job is cancelled, a `timeout` runs out or the terminal is closed. Before, such a signal left the files with the derives removed. The cargo that is running is stopped too, so the files are back at once.
 - A comparison error is read from its operator. The 1.103 compiler, which is nightly now, no longer says which trait is missing when references are compared (``cannot compare `&Order` ``), and a search then had to bisect: on ripgrep it took 37 compiles where it now takes 10.
 

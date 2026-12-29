@@ -27,3 +27,4 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `features` | Uses and types behind a feature that is off by default; a file that is only compiled with the feature (ADR-0006) |
 | `imports` | Imports left unused by a removed derive, in a crate where warnings are errors (ADR-0005). It compiles only with the lints capped |
 | `third-party` | A derive that is out of scope and what it needs |
+| `doc-tests` | Derives that only a doc test uses; doc tests that are not run, ignored, or fail when they are not run (ADR-0007) |

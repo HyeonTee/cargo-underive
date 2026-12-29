@@ -113,6 +113,7 @@ mod tests {
             tr,
             file: file.into(),
             line,
+            in_reach_of_doc_tests: false,
         }
     }
 

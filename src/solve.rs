@@ -49,6 +49,8 @@ pub struct Round {
     /// The errors of a round that had to guess, each as one line: the precise reading
     /// named no removed derive in them.
     pub unread: Vec<String>,
+    /// The errors are from the doc tests: everything else compiled.
+    pub in_doc_tests: bool,
 }
 
 pub struct Found {
@@ -124,6 +126,7 @@ impl Search<'_> {
             // That is not a round, and nothing is shown for it.
             let known = self.failed.get(&removed).cloned();
             let compiled = known.is_none();
+            let mut in_doc_tests = false;
             let errors = match known {
                 Some(errors) => errors,
                 None => {
@@ -137,9 +140,11 @@ impl Search<'_> {
                             step: Step::Compiled,
                             restored: 0,
                             unread: Vec::new(),
+                            in_doc_tests: false,
                         });
                         return Ok(trying);
                     }
+                    in_doc_tests = outcome.in_doc_tests;
                     self.failed.insert(removed.clone(), outcome.errors.clone());
                     outcome.errors
                 }
@@ -151,6 +156,7 @@ impl Search<'_> {
                 step: Step::Restored,
                 restored: 0,
                 unread: Vec::new(),
+                in_doc_tests,
             };
 
             let mut restore = self.named(&errors, &trying, attribute::attribute);
@@ -299,6 +305,7 @@ mod tests {
                 tr: Trait::Clone,
                 file: "/w/src/lib.rs".into(),
                 line: n + 1,
+                in_reach_of_doc_tests: false,
             })
             .collect()
     }
@@ -330,6 +337,7 @@ mod tests {
                 in_libraries: BTreeSet::new(),
                 rebuilt: BTreeSet::new(),
                 unused_imports: Vec::new(),
+                in_doc_tests: false,
             })
         }
     }
@@ -602,6 +610,10 @@ mod tests {
         let mut rounds = Vec::new();
         let found = {
             let mut tree = Tree::new(&workspace, baseline.checks.clone());
+            if candidates.iter().any(|c| c.in_reach_of_doc_tests) {
+                let doc_tests = crate::configure::doc_tests(&baseline.checks).unwrap();
+                tree = tree.with_doc_tests(doc_tests, &candidates);
+            }
             search(&candidates, &mut tree, &mut |r| rounds.push(r.clone())).unwrap()
         };
 
@@ -701,12 +713,13 @@ mod tests {
         fixture_binary: "binary",
         fixture_features: "features",
         fixture_workspace: "workspace",
+        fixture_doc_tests: "doc-tests",
     }
 
     /// `imports` is left out: it only compiles with the lints capped, which takes the
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 16);
+        assert_eq!(testutil::fixtures().len(), 17);
     }
 }

@@ -111,6 +111,20 @@ pub struct Outcome {
     /// The manifests of the packages of which cargo compiled a target in this run, and did
     /// not take it from its cache.
     pub rebuilt: BTreeSet<PathBuf>,
+    /// The errors are from the doc tests, which were compiled because everything else
+    /// compiled (ADR-0007).
+    pub in_doc_tests: bool,
+}
+
+/// What compiling the doc tests of the workspace gave ([`Check::doc_tests`]).
+pub struct DocTests {
+    /// The compile errors, of the doc tests and of the libraries they are linked with.
+    /// Empty when everything compiled.
+    pub errors: Vec<Diagnostic>,
+    /// The summary line of each test harness, without the time it took: how many doc tests
+    /// passed and failed. A doc test that compiles can still fail, which says nothing about
+    /// a derive; but with the same doc tests the same ones fail.
+    pub results: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -178,7 +192,8 @@ pub struct Check {
     /// Where cargo puts its output. `None` is the workspace's own target directory.
     pub target_dir: Option<PathBuf>,
     /// The cargo-underive binary, to run as the compiler wrapper of the workspace's crates
-    /// so that a denied lint stays a warning (ADR-0005). `None` compiles as cargo would.
+    /// so that a denied lint stays a warning (ADR-0005), and in place of each doc test so
+    /// that none is run (ADR-0007). `None` compiles as cargo would, and runs the doc tests.
     pub lint_cap: Option<PathBuf>,
     /// The files this configuration compiles, once a compile has told. A file that is only
     /// part of the crate with a feature on is not in the set of a compile without it.
@@ -253,6 +268,24 @@ fn output_of(command: &mut Command) -> std::io::Result<Output> {
 /// Tells the cargo-underive binary that it was started as the compiler wrapper.
 pub const WRAPPER_ENV: &str = "CARGO_UNDERIVE_RUSTC_WRAPPER";
 
+/// The first argument of the cargo-underive binary when it was started in place of a doc
+/// test (ADR-0007). The doc test's executable and its arguments follow.
+pub const RUNNER_ARG: &str = "--stand-in-for-a-doc-test";
+
+/// The platform cargo compiles for when no target is named, as `cargo -vV` prints it.
+pub fn host() -> Option<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let output = Command::new(cargo)
+        .arg("-vV")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_owned())
+}
+
 impl Check {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Check {
@@ -274,29 +307,87 @@ impl Check {
         }
     }
 
-    pub fn run(&self) -> Result<Outcome, CheckError> {
+    /// `cargo` with one of its commands, and what every compile of this configuration
+    /// shares: the features, the target directory and the capped lints.
+    fn cargo(&self, command: &[&str]) -> Command {
         // cargo sets `CARGO` for a subcommand, which keeps the toolchain the user picked.
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-        let mut command = Command::new(cargo);
-        command
+        let mut cargo = Command::new(cargo);
+        cargo
             .current_dir(&self.root)
-            .args(["check", "--workspace", "--all-targets", "--keep-going"])
+            .args(command)
             .arg("--message-format=json")
             .args(self.features.args())
             .stdin(Stdio::null());
-        if let Some(target) = &self.target {
-            command.arg("--target").arg(target);
-        }
         if let Some(dir) = &self.target_dir {
-            command.arg("--target-dir").arg(dir);
+            cargo.arg("--target-dir").arg(dir);
         }
         // A wrapper the user has set stays in charge: two cannot be chained.
         if let Some(wrapper) = &self.lint_cap
             && std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
         {
-            command
+            cargo
                 .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
                 .env(WRAPPER_ENV, "1");
+        }
+        cargo
+    }
+
+    /// Compiles the doc tests of every member, without running them (ADR-0007).
+    ///
+    /// `cargo check` does not compile doc tests, and cargo has no command that compiles
+    /// them and stops there. So this is `cargo test --doc`, with the cargo-underive binary
+    /// set as the program that runs a test executable: it gets the executable and does
+    /// nothing with it. A cargo that does not hand doc tests to that program runs them.
+    ///
+    /// `host` is the platform the doc tests are compiled for ([`host`]). Without it, or
+    /// without the binary, the doc tests are run.
+    pub fn doc_tests(&self, host: Option<&str>) -> Result<DocTests, CheckError> {
+        // Every member's doc tests are compiled, also after those of another one failed.
+        let mut command = self.cargo(&["test", "--doc", "--workspace", "--no-fail-fast"]);
+        // The compiler's errors are read as text, so they must come without colours.
+        command.args(["--color", "never"]);
+        if let (Some(stand_in), Some(host)) = (&self.lint_cap, host) {
+            let quoted =
+                |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+            command.arg("--config").arg(format!(
+                "target.{}.runner=[{}, {}]",
+                quoted(host),
+                quoted(&stand_in.to_string_lossy()),
+                quoted(RUNNER_ARG)
+            ));
+        }
+        let output = output_of(&mut command).map_err(CheckError::Spawn)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let failure = || CheckError::Cargo(String::from_utf8_lossy(&output.stderr).into_owned());
+        // The libraries are built first, and cargo says how that went.
+        let built = stdout.lines().find_map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).ok()?;
+            (line["reason"] == "build-finished").then(|| line["success"] == true)
+        });
+        let mut errors = match built {
+            Some(true) => Vec::new(),
+            Some(false) => {
+                let mut errors = parse(&stdout).errors;
+                if errors.is_empty() {
+                    return Err(failure());
+                }
+                for diagnostic in &mut errors {
+                    make_absolute(diagnostic, &self.root);
+                }
+                errors
+            }
+            None => return Err(failure()),
+        };
+        let (in_doc_tests, results) = parse_doc_tests(&stdout);
+        errors.extend(in_doc_tests);
+        Ok(DocTests { errors, results })
+    }
+
+    pub fn run(&self) -> Result<Outcome, CheckError> {
+        let mut command = self.cargo(&["check", "--workspace", "--all-targets", "--keep-going"]);
+        if let Some(target) = &self.target {
+            command.arg("--target").arg(target);
         }
         let output = output_of(&mut command).map_err(CheckError::Spawn)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -337,8 +428,84 @@ impl Check {
             compiled,
             in_libraries,
             rebuilt,
+            in_doc_tests: false,
         })
     }
+}
+
+/// Reads what the doc tests printed: the compile errors, and the summary lines.
+///
+/// A doc test that does not compile is listed as failed, with the compiler's errors as
+/// text and then the line `Couldn't compile the test.`. Each error becomes a diagnostic
+/// with the first line as its message and the rest as a note, which is what
+/// [`crate::attribute`] reads. A doc test that failed in another way is not an error here.
+fn parse_doc_tests(stdout: &str) -> (Vec<Diagnostic>, Vec<String>) {
+    let plain = |message: &str, level: &str| Diagnostic {
+        message: message.to_owned(),
+        code: None,
+        level: level.to_owned(),
+        spans: Vec::new(),
+        children: Vec::new(),
+    };
+    let mut errors = Vec::new();
+    let mut results = Vec::new();
+    // The output of the failed doc test that is being read: `---- name stdout ----` and
+    // the lines after it.
+    let mut section: Option<Vec<&str>> = None;
+    for line in stdout.lines().chain(["failures:"]) {
+        if let Some(result) = line.strip_prefix("test result: ") {
+            let counts = result.split("; finished in").next().unwrap_or(result);
+            results.push(counts.to_owned());
+        }
+        let starts = line.starts_with("---- ") && line.ends_with(" ----");
+        if !(starts || line == "failures:") {
+            if let Some(lines) = &mut section {
+                lines.push(line);
+            }
+            continue;
+        }
+        let ended = section.replace(Vec::new()).unwrap_or_default();
+        if !starts {
+            section = None;
+        }
+        if !ended.contains(&"Couldn't compile the test.") {
+            continue;
+        }
+        let before = errors.len();
+        let mut lines = ended.iter().peekable();
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.strip_prefix("error") else {
+                continue;
+            };
+            let (code, message) = match rest.strip_prefix('[').and_then(|r| r.split_once("]: ")) {
+                Some((code, message)) => (Some(code), message),
+                None => match rest.strip_prefix(": ") {
+                    Some(message) => (None, message),
+                    None => continue,
+                },
+            };
+            let mut below = Vec::new();
+            while let Some(next) = lines.next_if(|next| !next.starts_with("error")) {
+                below.push(*next);
+            }
+            if message.starts_with("aborting due to") {
+                continue;
+            }
+            let mut error = plain(message, "error");
+            error.code = code.map(|code| Code {
+                code: code.to_owned(),
+            });
+            if !below.is_empty() {
+                error.children.push(plain(&below.join("\n"), "note"));
+            }
+            errors.push(error);
+        }
+        // Not a line of it was read as an error, but it did not compile.
+        if errors.len() == before {
+            errors.push(plain("a doc test does not compile", "error"));
+        }
+    }
+    (errors, results)
 }
 
 /// Reads cargo's JSON output: the error diagnostics, and the files of the artifacts.
@@ -455,6 +622,124 @@ fn make_absolute(diagnostic: &mut Diagnostic, root: &Path) {
 mod tests {
     use super::*;
     use crate::testutil;
+
+    #[test]
+    fn a_doc_test_that_does_not_compile_gives_its_errors() {
+        let stdout = "\
+{\"reason\":\"build-finished\",\"success\":true}
+
+running 3 tests
+test src/lib.rs - (line 12) - compile fail ... ok
+test src/lib.rs - (line 1) ... FAILED
+test src/lib.rs - (line 8) ... FAILED
+
+failures:
+
+---- src/lib.rs - (line 1) stdout ----
+error[E0599]: no method named `clone` found for struct `Point` in the current scope
+ --> src/lib.rs:4:11
+  |
+6 | let b = a.clone();
+  |           ^^^^^ method not found in `Point`
+
+error: `Point` doesn't implement `Debug`
+ --> src/lib.rs:5:1
+
+error: aborting due to 2 previous errors
+
+For more information about this error, try `rustc --explain E0599`.
+Couldn't compile the test.
+---- src/lib.rs - (line 8) stdout ----
+Test executable succeeded, but it's marked `should_panic`.
+
+failures:
+    src/lib.rs - (line 1)
+    src/lib.rs - (line 8)
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+";
+        let (errors, results) = parse_doc_tests(stdout);
+        let read: Vec<(Option<&str>, &str)> = errors
+            .iter()
+            .map(|e| (e.code(), e.message.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    Some("E0599"),
+                    "no method named `clone` found for struct `Point` in the current scope"
+                ),
+                (None, "`Point` doesn't implement `Debug`"),
+            ]
+        );
+        // What is below the first line is kept, for the readings that need it.
+        assert!(
+            errors[0].children[0]
+                .message
+                .contains("method not found in `Point`")
+        );
+        // The search reads them as it reads the compiler's own.
+        let needs = crate::attribute::attribute(&errors[0]);
+        assert_eq!(needs[0].type_name, "Point");
+        assert_eq!(needs[0].tr, crate::scan::Trait::Clone);
+        assert_eq!(
+            results,
+            ["FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out"]
+        );
+    }
+
+    #[test]
+    fn a_doc_test_that_fails_when_it_runs_is_not_an_error() {
+        let stdout = "\
+running 2 tests
+test src/lib.rs - (line 1) ... ok
+test src/lib.rs - (line 8) ... FAILED
+
+failures:
+
+---- src/lib.rs - (line 8) stdout ----
+Test executable succeeded, but it's marked `should_panic`.
+
+failures:
+    src/lib.rs - (line 8)
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+   Doc-tests other
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let (errors, results) = parse_doc_tests(stdout);
+        assert!(errors.is_empty());
+        assert_eq!(
+            results,
+            [
+                "FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+                "ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_doc_test_that_does_not_compile_is_an_error_even_when_nothing_is_read() {
+        let stdout = "\
+failures:
+
+---- src/lib.rs - (line 1) stdout ----
+something the compiler has never said before
+Couldn't compile the test.
+
+failures:
+    src/lib.rs - (line 1)
+";
+        let (errors, _) = parse_doc_tests(stdout);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message, "a doc test does not compile");
+    }
 
     #[test]
     fn errors_are_read_and_everything_else_is_skipped() {

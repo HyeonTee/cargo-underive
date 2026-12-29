@@ -8,14 +8,14 @@ How the project is developed, tested and released. The reasons behind the design
 |---|---|
 | `src/scan.rs` | Finds the derives in a source file, with their byte ranges |
 | `src/edit.rs` | Removes derives from a source text, by byte range |
-| `src/check.rs` | Runs `cargo check` and reads its JSON output |
+| `src/check.rs` | Runs `cargo check` and reads its JSON output; compiles the doc tests (ADR-0007) |
 | `src/attribute.rs` | Reads a compiler error as "this type needs this trait" |
 | `src/workspace.rs` | The workspace's files, the candidates, and the files on disk during a search |
 | `src/configure.rs` | Chooses the check configurations and compiles the unchanged workspace |
 | `src/solve.rs` | The search |
 | `src/imports.rs` | Removes the imports that `--fix` leaves unused |
 | `src/report.rs` | The text and JSON output |
-| `src/main.rs` | The command line, and the compiler-wrapper mode (ADR-0005) |
+| `src/main.rs` | The command line, the compiler-wrapper mode (ADR-0005) and the stand-in for a doc test (ADR-0007) |
 | `tests/cli.rs` | Runs the built binary on copies of the fixtures |
 | `tests/fixtures/` | Small packages with a known answer; see its [README](tests/fixtures/README.md) |
 | `tests/diagnostics/` | Recorded compiler errors that `attribute` is tested against |
@@ -54,7 +54,7 @@ The oracle prints `search misses:` lines for some fixtures. Those are about the 
 1. Make `tests/fixtures/<name>/` with a `Cargo.toml` that has its own empty `[workspace]` table, and the sources.
 2. Write `unused.txt` by hand: one line per unused derive, as `path Type Trait`.
 3. If it tests editing, add `fixed/` with the files as they must be after `--fix`.
-4. Run the oracle on it. It removes the listed derives and expects a compile, then removes every other candidate on its own and expects a failure.
+4. Run the oracle on it. It removes the listed derives and expects a compile, then removes every other candidate on its own and expects a failure. A compile there is `cargo check`, and the doc tests when the fixture has any.
 5. Add it to the `fixtures!` list in `src/solve.rs` and raise the count in the test next to it, and add a row to `tests/fixtures/README.md`.
 
 If the candidate rules changed, the prototype has to learn the new rule too (`candidates` and `closed_crate` in `tools/underive_proto.py`), or the oracle will disagree.

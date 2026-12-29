@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use crate::check::{Check, Features};
 use crate::imports::{self, Key};
-use crate::workspace::{Seen, Workspace};
+use crate::workspace::{DocBaseline, Seen, Workspace};
 
 /// The check configurations the user asked for on top of the automatic ones.
 #[derive(Default)]
@@ -116,6 +116,39 @@ pub fn baseline(
         ));
     }
     Ok(baseline)
+}
+
+/// Compiles the doc tests of the unchanged workspace (ADR-0007), in each of the `checks`
+/// that is for the platform cargo runs on. For another platform cargo does not compile
+/// them.
+///
+/// The search compiles the doc tests again whenever it removes a derive they can use, and
+/// what they give then only means something next to what they gave here. So they must
+/// compile as they are.
+pub fn doc_tests(checks: &[Check]) -> Result<DocBaseline, String> {
+    let host = crate::check::host();
+    let mut compiled = Vec::new();
+    for check in checks.iter().filter(|check| check.target.is_none()) {
+        let name = check.name();
+        match check.doc_tests(host.as_deref()) {
+            Ok(doc_tests) if doc_tests.errors.is_empty() => {
+                compiled.push((check.clone(), doc_tests.results));
+            }
+            Ok(doc_tests) => {
+                let first = doc_tests.errors.first().map_or("", |e| e.message.as_str());
+                return Err(format!(
+                    "with {name}: {} errors, the first: {first}",
+                    doc_tests.errors.len()
+                ));
+            }
+            Err(e) => return Err(format!("with {name}: {e}")),
+        }
+    }
+    Ok(DocBaseline {
+        checks: compiled,
+        host,
+        ended: std::time::Instant::now(),
+    })
 }
 
 #[cfg(test)]

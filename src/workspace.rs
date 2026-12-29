@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use crate::check::{Check, CheckError, Outcome};
+use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome};
 use crate::edit::{self, DeriveRef};
 use crate::scan::{self, Condition, Trait, TypeDecl};
 
@@ -43,6 +43,10 @@ pub struct Candidate {
     pub file: PathBuf,
     /// The line of the derive attribute.
     pub line: usize,
+    /// On a `pub` type in a file of a library target, so that a doc test can use it
+    /// (ADR-0007). A doc test is a crate of its own and sees a library as any other crate
+    /// does.
+    pub in_reach_of_doc_tests: bool,
 }
 
 /// A source file that has at least one derive attribute on a type.
@@ -203,7 +207,8 @@ impl Workspace {
                     Condition::Other => false,
                 };
                 // A file that is in no library target has no users outside its package.
-                let closed = file.closed || !seen.in_libraries.contains(&file.path);
+                let in_library = seen.in_libraries.contains(&file.path);
+                let closed = file.closed || !in_library;
                 if !was_seen || (decl.public && !closed) {
                     continue;
                 }
@@ -219,6 +224,7 @@ impl Workspace {
                                 tr: handled,
                                 file: file.path.clone(),
                                 line: derive_attr.line,
+                                in_reach_of_doc_tests: decl.public && in_library,
                             });
                         }
                     }
@@ -369,6 +375,30 @@ pub struct Tree<'w> {
     /// For each file, what is on disk now when that is not the original content.
     edited: Vec<Option<String>>,
     restore_on_drop: bool,
+    /// The doc tests, when the search has to compile them too.
+    doc_tests: Option<DocTestBuild>,
+}
+
+/// How the doc tests of the unchanged workspace compiled, in the check configurations that
+/// compile them: the ones for the platform cargo runs on.
+pub struct DocBaseline {
+    /// Each configuration with the summary lines its doc tests gave
+    /// ([`DocTests::results`]).
+    pub checks: Vec<(Check, Vec<String>)>,
+    /// The platform they are compiled for.
+    pub host: Option<String>,
+    /// When the last of them ended.
+    pub ended: std::time::Instant,
+}
+
+/// What a [`Tree`] keeps to compile the doc tests (ADR-0007).
+struct DocTestBuild {
+    baseline: DocBaseline,
+    /// The candidates a doc test can use. The doc tests are compiled only when one of
+    /// them is removed.
+    in_reach: BTreeSet<DeriveId>,
+    /// The files that were written since the doc tests were last compiled.
+    written: BTreeSet<usize>,
 }
 
 impl<'w> Tree<'w> {
@@ -379,7 +409,67 @@ impl<'w> Tree<'w> {
             checks,
             edited: workspace.files.iter().map(|_| None).collect(),
             restore_on_drop: true,
+            doc_tests: None,
         }
+    }
+
+    /// Makes [`Build::build`] compile the doc tests as well, whenever everything else
+    /// compiles without one of the `candidates` that a doc test can use.
+    pub fn with_doc_tests(mut self, baseline: DocBaseline, candidates: &[Candidate]) -> Self {
+        self.doc_tests = Some(DocTestBuild {
+            baseline,
+            in_reach: candidates
+                .iter()
+                .filter(|c| c.in_reach_of_doc_tests)
+                .map(|c| c.id)
+                .collect(),
+            written: BTreeSet::new(),
+        });
+        self
+    }
+
+    /// Compiles the doc tests in each of their configurations, and returns the errors of
+    /// the first one that fails. `None` when they compile as they did at the start.
+    fn doc_test_errors(&mut self) -> Result<Option<Vec<Diagnostic>>, BuildError> {
+        let Some(mut doc_tests) = self.doc_tests.take() else {
+            return Ok(None);
+        };
+        // cargo builds the libraries for the doc tests on its own schedule, and decides by
+        // modification time what to build again. A file that was written within the same
+        // second as the last build ended can look unchanged, so every file written since
+        // is written once more, at a time that is later for sure.
+        let since = doc_tests.baseline.ended.elapsed();
+        let tick = std::time::Duration::from_millis(1100);
+        if since < tick {
+            std::thread::sleep(tick - since);
+        }
+        let written: Vec<usize> = std::mem::take(&mut doc_tests.written).into_iter().collect();
+        let mut failure = self.touch(&written).map(|()| None);
+        if failure.is_ok() {
+            for (check, expected) in &doc_tests.baseline.checks {
+                let host = doc_tests.baseline.host.as_deref();
+                match check.doc_tests(host) {
+                    Err(e) => failure = Err(BuildError::Check(e)),
+                    Ok(DocTests { errors, .. }) if !errors.is_empty() => failure = Ok(Some(errors)),
+                    // No error was read, but the doc tests did not end as they did at the
+                    // start: one that used to be compiled may not have been.
+                    Ok(DocTests { results, .. }) if results != *expected => {
+                        failure = Ok(Some(vec![Diagnostic {
+                            message: "the doc tests did not end as they did before".to_owned(),
+                            code: None,
+                            level: "error".to_owned(),
+                            spans: Vec::new(),
+                            children: Vec::new(),
+                        }]));
+                    }
+                    Ok(_) => continue,
+                }
+                break;
+            }
+        }
+        doc_tests.baseline.ended = std::time::Instant::now();
+        self.doc_tests = Some(doc_tests);
+        failure
     }
 
     /// Makes the files on disk the original ones without the derives in `removed`, and
@@ -439,7 +529,25 @@ impl Build for Tree<'_> {
             .iter()
             .map(|&index| (&files[index].path, &files[index].manifest))
             .collect();
-        run_all_after_edit(&self.checks, &edited, &mut || self.touch(&written))
+        let mut outcome = run_all_after_edit(&self.checks, &edited, &mut || self.touch(&written))?;
+        let in_reach = match &mut self.doc_tests {
+            Some(doc_tests) => {
+                doc_tests.written.extend(&written);
+                removed.iter().any(|id| doc_tests.in_reach.contains(id))
+            }
+            None => false,
+        };
+        // `cargo check` does not compile doc tests. They cost a build of the libraries, so
+        // they come last, and only when a derive they can use is removed.
+        if outcome.success
+            && in_reach
+            && let Some(errors) = self.doc_test_errors()?
+        {
+            outcome.success = false;
+            outcome.errors = errors;
+            outcome.in_doc_tests = true;
+        }
+        Ok(outcome)
     }
 }
 

@@ -1,0 +1,5 @@
+src/lib.rs Point Eq
+src/lib.rs Point Hash
+src/lib.rs Limits Clone
+src/lib.rs Rank Clone
+src/lib.rs Mode Debug

@@ -50,6 +50,8 @@ The exit code is 0 when nothing is unused or `--fix` removed it, 1 when unused d
 
 It removes every candidate derive, runs `cargo check --workspace --all-targets`, and puts back the derives the compiler's errors ask for. It repeats that until the workspace compiles. What is still removed is unused. A set of derives is reported only after a compile without exactly that set has succeeded, so a derive that is used is never reported.
 
+`cargo check` does not compile doc tests, so they are compiled as well when a removed derive is one they can use: a derive on a `pub` type of a library. They are compiled and not run. That builds the libraries once, which a workspace without such types does not pay for.
+
 The source files are edited in place while it runs. Without `--fix` they are put back at the end, also after an error, Ctrl-C, or a signal that asks the process to end (SIGTERM, SIGHUP). Because of that it asks for a clean git working tree, like `cargo fix` does. An editor or a file watcher that is open on the workspace sees the files change and change back.
 
 ## What it looks at

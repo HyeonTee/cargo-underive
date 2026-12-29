@@ -30,3 +30,4 @@ The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
 | [0004](0004-search-in-place-and-restore.md) | Search in the working tree and restore the files afterwards | Accepted |
 | [0005](0005-cap-lints-with-a-compiler-wrapper.md) | Cap the lints by running as the compiler wrapper of the workspace | Accepted |
 | [0006](0006-compile-in-more-than-one-check-configuration.md) | Compile with the default features and with all features | Accepted |
+| [0007](0007-compile-the-doc-tests-without-running-them.md) | Compile the doc tests when a derive they can use is removed, without running them | Proposed |

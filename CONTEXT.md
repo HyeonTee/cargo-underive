@@ -38,8 +38,12 @@ _Avoid_: dead derive, redundant derive
 One way of compiling the workspace: a choice of features and the platform to compile for. A derive is unused only if it is unused in all of them.
 _Avoid_: profile, build
 
+**In reach of the doc tests**:
+Said of a candidate on a type declared `pub` in a file of a library target. A doc test is a crate of its own, so these are the only derives it can use. The doc tests are compiled only when such a candidate is removed.
+_Avoid_: exported, visible
+
 **Round**:
-One compile of the workspace with the current set of removed candidates, followed by restoring the candidates its errors point to.
+One compile of the workspace with the current set of removed candidates, followed by restoring the candidates its errors point to. The compile is every check configuration, and then the doc tests when a removed candidate is in reach of them.
 _Avoid_: iteration, pass
 
 **Restore**:

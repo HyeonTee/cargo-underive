@@ -1,0 +1,11 @@
+[package]
+name = "fixture-doc-tests"
+version = "0.0.0"
+# Before 2024 each doc test is a program of its own, and one that is marked `should_panic`
+# fails when it is not run.
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[workspace]

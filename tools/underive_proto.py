@@ -216,6 +216,18 @@ def check(root):
                 errs.append((m['target']['name'], m['message']))
         if p.returncode != 0:
             return False, errs, time.time() - t0
+    # ADR-0007: `cargo check` does not compile doc tests. The oracle runs them, which the
+    # real tool avoids; a doc test that does not compile says so in its output.
+    if any('```' in open(os.path.join(d, f)).read()
+           for d, dirs, fs in os.walk(root) if 'target' not in d.split(os.sep) and 'fixed' not in d.split(os.sep)
+           for f in fs if f.endswith('.rs')):
+        for extra in configurations:
+            p = subprocess.run(['cargo', 'test', '--doc', '--workspace', '--no-fail-fast', '--color', 'never'] + extra,
+                               cwd=root, capture_output=True, text=True, env=ENV)
+            if "Couldn't compile the test." in p.stdout or 'could not compile' in p.stderr:
+                text = p.stdout + p.stderr
+                errs.append(('doc tests', {'message': text, 'code': None, 'children': [], 'spans': []}))
+                return False, errs, time.time() - t0
     return True, errs, time.time() - t0
 
 

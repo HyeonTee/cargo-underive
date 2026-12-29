@@ -514,6 +514,66 @@ fn the_manifest_path_picks_the_workspace() {
     assert!(run.stdout.starts_with("src/lib.rs:"), "{}", run.stdout);
 }
 
+/// Puts a doc test at the top of the fixture's library.
+fn with_doc_test(copy: &Copy, lines: &[&str]) -> String {
+    let mut source = String::from("//! ```\n");
+    for line in lines {
+        source.push_str(&format!("//! {line}\n"));
+    }
+    source.push_str("//! ```\n//!\n");
+    source.push_str(&copy.read("src/lib.rs"));
+    std::fs::write(copy.path().join("src/lib.rs"), &source).unwrap();
+    source
+}
+
+#[test]
+fn a_derive_that_only_a_doc_test_uses_is_used_and_no_doc_test_is_run() {
+    let copy = Copy::of("doc-tests", "doc-tests");
+    // A doc test that leaves a file behind when it runs.
+    let before = with_doc_test(
+        &copy,
+        &[r#"std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/ran"), "").unwrap();"#],
+    );
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        "\
+src/lib.rs:17  Point   Eq, Hash
+src/lib.rs:28  Limits  Clone
+src/lib.rs:38  Rank    Clone
+src/lib.rs:42  Mode    Debug
+
+5 of 10 derives can be removed
+"
+    );
+    assert!(
+        run.stderr.contains("compiling the doc tests as they are"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("in the doc tests, "), "{}", run.stderr);
+    assert!(!copy.path().join("ran").exists(), "a doc test was run");
+    assert_eq!(copy.read("src/lib.rs"), before);
+}
+
+#[test]
+fn doc_tests_that_do_not_compile_leave_the_public_types_of_a_library_alone() {
+    let copy = Copy::of("doc-tests", "doc-tests-broken");
+    let before = with_doc_test(&copy, &[r#"let number: u8 = "text";"#]);
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    // Every candidate of the fixture is on a public type of its library.
+    assert_eq!(run.stdout, "there are no derives to check\n");
+    assert!(
+        run.stderr
+            .contains("warning: the doc tests do not compile as they are"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(copy.read("src/lib.rs"), before);
+}
+
 /// A signal that asks the process to end, as a cancelled CI job or `timeout` sends it, is
 /// not Ctrl-C: it reaches this process only, and cargo goes on compiling.
 #[cfg(unix)]

@@ -78,6 +78,14 @@ struct Args {
 /// What the run found, as an exit code: 0 for nothing unused or fixed, 1 for unused derives
 /// that were only reported, 2 for an error.
 fn main() -> ExitCode {
+    // In place of a doc test (ADR-0007): the doc test is not run. This comes first, since
+    // the wrapper's variable is set for everything cargo starts.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == check::RUNNER_ARG)
+    {
+        return ExitCode::SUCCESS;
+    }
     if std::env::var_os(check::WRAPPER_ENV).is_some() {
         return compile_with_capped_lints();
     }
@@ -155,7 +163,27 @@ fn run(args: &Args) -> Result<bool, String> {
             configurations.join(", and with ")
         ));
     }
-    let candidates = workspace.candidates(&baseline.seen);
+    let mut candidates = workspace.candidates(&baseline.seen);
+    // A doc test can use a derive on a public type of a library, and `cargo check` does
+    // not compile doc tests (ADR-0007).
+    let mut doc_tests = None;
+    if candidates.iter().any(|c| c.in_reach_of_doc_tests) {
+        note("compiling the doc tests as they are".to_owned());
+        match configure::doc_tests(&baseline.checks) {
+            Ok(compiled) => doc_tests = Some(compiled),
+            Err(_) if check::interrupted() => {
+                return Err("interrupted; the source files were not changed".to_owned());
+            }
+            Err(why) => {
+                eprintln!(
+                    "warning: the doc tests do not compile as they are ({}), so the derives \
+                     on the public types of libraries are left alone",
+                    why.trim_end()
+                );
+                candidates.retain(|c| !c.in_reach_of_doc_tests);
+            }
+        }
+    }
     let empty = report::Result {
         workspace_root: &workspace.root,
         configurations: &configurations,
@@ -192,6 +220,9 @@ fn run(args: &Args) -> Result<bool, String> {
     };
     let base_prefix = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
     let mut tree = Tree::new(&workspace, baseline.checks.clone());
+    if let Some(doc_tests) = doc_tests {
+        tree = tree.with_doc_tests(doc_tests, &candidates);
+    }
     let found = {
         let mut guarded = Guarded { tree: &mut tree };
         let mut on_round = |round: &Round| {
@@ -358,7 +389,10 @@ fn describe(round: &Round) -> String {
         ..
     } = round;
     let count = |n: &usize, what: &str| format!("{n} {what}{}", if *n == 1 { "" } else { "s" });
-    let errors = count(errors, "error");
+    let mut errors = count(errors, "error");
+    if round.in_doc_tests {
+        errors.push_str(" in the doc tests");
+    }
     let restored = count(restored, "derive");
     let what = match round.step {
         Step::Compiled => "compiles".to_owned(),
@@ -392,6 +426,7 @@ mod tests {
             step: Step::Restored,
             restored: 5,
             unread: Vec::new(),
+            in_doc_tests: false,
         };
         assert_eq!(
             describe(&round),
@@ -404,6 +439,7 @@ mod tests {
             step: Step::Compiled,
             restored: 0,
             unread: Vec::new(),
+            in_doc_tests: false,
         };
         assert_eq!(describe(&round), "round 4: 35 derives removed, compiles");
         let round = Round {
@@ -413,10 +449,11 @@ mod tests {
             step: Step::Restored,
             restored: 1,
             unread: Vec::new(),
+            in_doc_tests: true,
         };
         assert_eq!(
             describe(&round),
-            "round 5: 1 derive removed, 1 error, 1 derive put back"
+            "round 5: 1 derive removed, 1 error in the doc tests, 1 derive put back"
         );
     }
 }
