@@ -29,5 +29,5 @@ A run looks at the derives of every member. In a large workspace that is a long 
 
 - The first compile takes as long as without the flag. The later rounds are fewer and build less, since fewer derives are removed.
 - A derive that is not checked stays, and keeps what it needs. If an unused `Debug` in another package needs the `Debug` of a type in this one, the latter is reported only by a run that checks both.
-- The other way round, a run with `--package` can find a derive that the full run misses. Types with the same name are put back together when an error does not show which one it means (ADR-0002), and with fewer candidates there are fewer of those. In `ripgrep`, where eight structs are called `Config`, `-p ripgrep` finds two unused `Debug` more than the run for all ten packages.
+- The other way round, a run with `--package` can find a derive that the full run misses. When an error does not show which of several types with one name it means, the search can take the wrong one (ADR-0002), and with fewer candidates there are fewer of those.
 - A run with `--package` is not the whole answer. For an exit code in CI, run it without.

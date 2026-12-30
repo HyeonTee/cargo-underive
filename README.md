@@ -29,12 +29,12 @@ What it finds in six command-line tools, at the commits named:
 |---|---:|---:|---:|
 | [fd](https://github.com/sharkdp/fd) at `d5e5384` | 74 | 36 | 2 |
 | [hyperfine](https://github.com/sharkdp/hyperfine) at `c516152` | 100 | 46 | 22 |
-| [just](https://github.com/casey/just) at `49b3ff4` | 426 | 44 | 28 |
-| [ripgrep](https://github.com/BurntSushi/ripgrep) at `496a9db` | 514 | 158 | 31 |
+| [just](https://github.com/casey/just) at `49b3ff4` | 426 | 48 | 32 |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) at `496a9db` | 514 | 162 | 31 |
 | [tokei](https://github.com/XAMPPRocky/tokei) at `v15.0.0` | 31 | 22 | 6 |
 | [zoxide](https://github.com/ajeetdsouza/zoxide) at `v0.11.0` | 38 | 29 | 8 |
 
-After `--fix`, the tests of each project pass. The numbers are a count and not a verdict: most of these derives are `Debug`, `Eq` and `Copy`, which are often written on purpose, and the last column is the run without them (`--skip Debug,Eq,Copy`). Measured with Rust 1.101, and ripgrep with a nightly compiler, which one of its benchmarks needs. The runs were on macOS alone: with a Windows target added, just has 43, since code for Windows uses one of the 44.
+After `--fix`, the tests of each project pass. The numbers are a count and not a verdict: most of these derives are `Debug`, `Eq` and `Copy`, which are often written on purpose, and the last column is the run without them (`--skip Debug,Eq,Copy`). Measured with Rust 1.101, and ripgrep with a nightly compiler, which one of its benchmarks needs. The runs were on macOS alone: with a Windows target added, just has 47, since code for Windows uses one of the 48.
 
 ## Install
 
@@ -110,7 +110,7 @@ In a large workspace, look at one package at a time with `--package` (`-p`), whi
 cargo underive -p my-parser
 ```
 
-The whole workspace is still compiled, since a derive of `my-parser` may be used in another package. The result can differ a little from that of a full run. A derive that only an unused derive of another package needs is kept, which a full run would report. A full run in turn can miss a derive on a type whose name is also used in another package.
+The whole workspace is still compiled, since a derive of `my-parser` may be used in another package. The result can differ a little from that of a full run. A derive that only an unused derive of another package needs is kept, which a full run would report. A full run in turn can now and then miss a derive on a type whose name is also used in another package, when an error does not show which one it means.
 
 With the traits a workspace keeps as a rule left out and the exceptions marked, `cargo underive` exits with 0 until a derive goes out of use, which makes it a check for CI.
 

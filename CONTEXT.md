@@ -87,6 +87,10 @@ _Avoid_: parsing, matching
 **Unattributed error**:
 A compiler error from which no removed candidate can be named.
 
+**Unclear error**:
+A compiler error that names a type by a name that several types with a removed candidate have, when neither the defining file nor how near they are tells which one it means.
+_Avoid_: ambiguous error
+
 **Bisection**:
 The fallback when a round leaves only unattributed errors: restore half of the removed candidates and compile again, narrowing down which ones are used.
 _Avoid_: binary search, fallback (alone)

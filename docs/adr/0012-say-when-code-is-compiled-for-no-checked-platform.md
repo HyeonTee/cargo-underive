@@ -7,7 +7,7 @@
 
 A compile only answers for the code it compiled (ADR-0006). Code under `#[cfg(windows)]` is left out of a compile on Linux, and a derive that only it uses is reported as unused. `--fix` then removes the derive and breaks the build for Windows.
 
-The platforms to compile for can be named with `--target`, and since ADR-0011 in `Cargo.toml`. Nothing said that a workspace needs them. In `just`, a run on macOS reports 44 derives, and one of them is `PartialEq` on a type that only code for Windows compares. With a Windows target added the run reports 43.
+The platforms to compile for can be named with `--target`, and since ADR-0011 in `Cargo.toml`. Nothing said that a workspace needs them. In `just`, a run on macOS reports 48 derives, and one of them is `PartialEq` on a type that only code for Windows compares. With a Windows target added the run reports 47.
 
 ADR-0011 left open whether to say so.
 

@@ -600,6 +600,12 @@ fn describe(round: &Round) -> String {
         Step::Compiled => "compiles".to_owned(),
         Step::Restored => format!("{errors}, {restored} put back"),
         Step::RestoredLoosely => format!("{errors}, {restored} put back on a guess"),
+        Step::RestoredByName => {
+            format!("{errors}, {restored} put back for types that share a name")
+        }
+        Step::SplitByName => {
+            format!("{errors} about types that share a name, trying those apart")
+        }
         Step::Split => format!("{errors} that {names} no derive, trying half"),
         Step::Isolated => format!("{errors} that {names} no derive, 1 derive put back"),
     };

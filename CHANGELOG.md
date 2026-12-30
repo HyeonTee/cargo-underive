@@ -2,6 +2,10 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- Types that share a name are told apart when an error does not show which one it means: by how near they are to the error, and by a second look at the end when that does not decide. They were all counted as used, so unused derives on them were missed: 4 in `just`, which now has 48, and 4 in `ripgrep`, which has 162. This matters more with the 1.103 nightly, which names fewer places in its errors.
+
 ## 0.11.0 (2026-12-30)
 
 - `--package <NAME>` (`-p`) checks the derives of that package and no others. The whole workspace is still compiled, so a derive that another package uses is not reported. The JSON has the packages that were checked in `packages`.

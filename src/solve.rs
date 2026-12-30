@@ -13,8 +13,12 @@
 //! what it asked for stays restored. So after a search that had to guess, the candidates
 //! that were restored from the first guess on are tried again on top of the result, until
 //! that finds nothing more.
+//!
+//! An error that names a type by a name that several types have is such a guess as well, when
+//! nothing in it tells them apart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use crate::attribute::{self, Need};
 use crate::check::{Diagnostic, Source};
@@ -30,8 +34,14 @@ pub enum Step {
     Restored,
     /// Only the loose reading of the errors named derives to restore.
     RestoredLoosely,
+    /// The errors named derives only by a name that several types have: all of those are
+    /// restored.
+    RestoredByName,
     /// The errors named nothing: the removed candidates are split in two (bisection).
     Split,
+    /// As [`Step::RestoredByName`], in the second look: the types that share a name are
+    /// tried apart from the rest.
+    SplitByName,
     /// The errors named nothing and one candidate was left: it is used.
     Isolated,
 }
@@ -81,6 +91,7 @@ pub fn search(
         on_round,
         rounds: 0,
         open: None,
+        looking_again: false,
         failed: BTreeMap::new(),
         kept_for_warnings: BTreeMap::new(),
     };
@@ -90,8 +101,10 @@ pub fn search(
     } else {
         search.settle(&BTreeSet::new(), all)?
     };
-    // Up to its first guess a search only restores derives that are used, so only what was
-    // still removed at that point is worth another look.
+    // What a search restores before its first guess is used, but for a type that was wrongly
+    // taken to be the nearest of its name. So only what was still removed at that point is
+    // worth another look.
+    search.looking_again = true;
     while let Some(open) = search.open.take() {
         let again: BTreeSet<DeriveId> = open.difference(&unused).copied().collect();
         if again.is_empty() {
@@ -113,6 +126,15 @@ pub fn search(
     })
 }
 
+/// The removed candidates that the errors of a round name.
+#[derive(Default)]
+struct Named {
+    /// The error shows which candidate it means.
+    sure: BTreeSet<DeriveId>,
+    /// The candidates of several types that share the name in the error.
+    unclear: BTreeSet<DeriveId>,
+}
+
 struct Search<'a> {
     candidates: &'a [Candidate],
     defaults: &'a BTreeMap<String, BTreeSet<String>>,
@@ -121,6 +143,8 @@ struct Search<'a> {
     rounds: usize,
     /// What was removed, apart from the base, at the first round that had to guess.
     open: Option<BTreeSet<DeriveId>>,
+    /// The search is done, and what its guesses restored is tried again.
+    looking_again: bool,
     /// The removed sets that did not compile, each with its errors and where they are from.
     failed: BTreeMap<BTreeSet<DeriveId>, (Vec<Diagnostic>, Source)>,
     /// The candidates that were restored for a new warning, each with its message.
@@ -176,19 +200,36 @@ impl Search<'_> {
             };
 
             let mut read: fn(&Diagnostic) -> Vec<Need> = attribute::attribute;
-            let mut restore = self.named(&errors, &trying, read);
-            if restore.is_empty() {
+            let mut named = self.named(&errors, &trying, read);
+            if named.sure.is_empty() && named.unclear.is_empty() {
                 read = attribute::attribute_loosely;
-                restore = self.named(&errors, &trying, read);
+                named = self.named(&errors, &trying, read);
                 round.step = Step::RestoredLoosely;
                 round.unread = errors.iter().map(one_line).collect();
                 self.open.get_or_insert_with(|| trying.clone());
+            }
+            // What is unclear waits: the error is still there in the next round, and may be
+            // gone with what is sure.
+            let Named {
+                sure: mut restore,
+                unclear,
+            } = named;
+            if restore.is_empty() && !unclear.is_empty() {
+                self.open.get_or_insert_with(|| trying.clone());
+                if self.looking_again {
+                    round.step = Step::SplitByName;
+                } else {
+                    round.step = Step::RestoredByName;
+                    restore.clone_from(&unclear);
+                }
             }
             if !restore.is_empty() {
                 if errors_from == Source::NewWarnings {
                     for warning in &errors {
                         let named = self.named(std::slice::from_ref(warning), &trying, read);
-                        self.keep_for(warning, named);
+                        let named = named.sure.union(&named.unclear);
+                        let named = named.filter(|id| restore.contains(id)).copied();
+                        self.keep_for(warning, named.collect());
                     }
                 }
                 round.restored = restore.len();
@@ -210,12 +251,17 @@ impl Search<'_> {
                 self.show(compiled, &round);
                 return Ok(BTreeSet::new());
             }
-            round.step = Step::Split;
+            let second: BTreeSet<DeriveId> = if unclear.is_empty() || unclear == trying {
+                // The ids are in source order, so each half keeps the derives of a type and
+                // of a file together as far as it can.
+                trying.iter().skip(trying.len() / 2).copied().collect()
+            } else {
+                unclear
+            };
+            if round.step != Step::SplitByName {
+                round.step = Step::Split;
+            }
             self.show(compiled, &round);
-            // The ids are in source order, so each half keeps the derives of a type and of
-            // a file together as far as it can.
-            let second: BTreeSet<DeriveId> =
-                trying.iter().skip(trying.len() / 2).copied().collect();
             let first: BTreeSet<DeriveId> = trying.difference(&second).copied().collect();
             let mut unused = self.settle(base, first)?;
             let with_first: BTreeSet<DeriveId> = base.union(&unused).copied().collect();
@@ -247,9 +293,12 @@ impl Search<'_> {
         errors: &[Diagnostic],
         trying: &BTreeSet<DeriveId>,
         read: fn(&Diagnostic) -> Vec<Need>,
-    ) -> BTreeSet<DeriveId> {
-        let mut named = BTreeSet::new();
-        for need in errors.iter().flat_map(read) {
+    ) -> Named {
+        let mut named = Named::default();
+        let needs = errors
+            .iter()
+            .flat_map(|error| read(error).into_iter().map(move |need| (error, need)));
+        for (error, need) in needs {
             // A trait cannot be implemented without the traits it builds on, so those are
             // restored in the same round.
             for &tr in with_supertraits(need.tr) {
@@ -261,7 +310,8 @@ impl Search<'_> {
                     })
                     .collect();
                 // Types that share the name are told apart by the defining file, when the
-                // error shows it and it is one of theirs. Otherwise all of them are restored.
+                // error shows it and it is one of theirs, and otherwise by how near they are
+                // to the error.
                 let defined_in = need
                     .defined_in
                     .as_ref()
@@ -272,12 +322,20 @@ impl Search<'_> {
                     .filter(|c| Some(&c.file) == defined_in.as_ref())
                     .collect();
                 let chosen = if in_file.is_empty() { matches } else { in_file };
-                named.extend(chosen.iter().map(|c| c.id));
-                if chosen.is_empty() {
-                    named.extend(self.behind_defaults(&need.type_name, tr, trying));
+                let chosen = nearest(chosen, error);
+                match chosen.as_slice() {
+                    [] => {
+                        let behind = self.behind_defaults(&need.type_name, tr, trying);
+                        named.sure.extend(behind);
+                    }
+                    [one] => {
+                        named.sure.insert(one.id);
+                    }
+                    several => named.unclear.extend(several.iter().map(|c| c.id)),
                 }
             }
         }
+        named.unclear.retain(|id| !named.sure.contains(id));
         named
     }
 
@@ -316,6 +374,32 @@ impl Search<'_> {
         }
         behind
     }
+}
+
+/// The candidates whose files share the most directories with the place of the error.
+///
+/// Code mostly uses the type of its own module or crate when another one has the same name.
+/// If the error is about a type further away, it is still there in the next round, and the
+/// nearer one is no longer among the removed.
+fn nearest<'c>(candidates: Vec<&'c Candidate>, error: &Diagnostic) -> Vec<&'c Candidate> {
+    if candidates.len() < 2 {
+        return candidates;
+    }
+    let primary = error.spans.iter().filter(|span| span.is_primary);
+    let places: Vec<PathBuf> = primary
+        .map(|span| &span.call_site().file_name)
+        .map(|file| crate::workspace::resolved(file).unwrap_or_else(|_| file.clone()))
+        .collect();
+    let shared = |candidate: &Candidate| {
+        let with = |place: &PathBuf| {
+            let parts = place.components().zip(candidate.file.components());
+            parts.take_while(|(a, b)| a == b).count()
+        };
+        places.iter().map(with).max().unwrap_or(0)
+    };
+    let most = candidates.iter().map(|c| shared(c)).max();
+    let near = candidates.into_iter();
+    near.filter(|c| Some(shared(c)) == most).collect()
 }
 
 /// An error on one line: its code, its message and where it is.
@@ -673,6 +757,101 @@ mod tests {
         assert_eq!(found.unused, ids(&[1]));
     }
 
+    /// Candidates for `Clone` on types that are all called `Config`, one in each file.
+    fn configs(files: &[&str]) -> Vec<Candidate> {
+        let mut configs = candidates(files.len());
+        for (candidate, file) in configs.iter_mut().zip(files) {
+            candidate.type_name = "Config".into();
+            candidate.file = file.into();
+        }
+        configs
+    }
+
+    fn about_config(file: &str) -> Diagnostic {
+        let mut e = error("`Vec<Config>` doesn't implement `Clone`".into());
+        e.spans.push(crate::check::Span {
+            file_name: file.into(),
+            is_primary: true,
+            ..Default::default()
+        });
+        e
+    }
+
+    fn search_configs<F: FnMut(&BTreeSet<DeriveId>) -> Vec<Diagnostic>>(
+        candidates: &[Candidate],
+        errors: F,
+    ) -> (BTreeSet<DeriveId>, Vec<Step>) {
+        let mut fake = Fake {
+            errors,
+            builds: Vec::new(),
+        };
+        let mut steps = Vec::new();
+        let found = search(candidates, &BTreeMap::new(), &mut fake, &mut |r| {
+            steps.push(r.step)
+        });
+        (found.unwrap().unused, steps)
+    }
+
+    #[test]
+    fn of_types_with_one_name_the_nearest_to_the_error_is_restored() {
+        let configs = configs(&["/w/a/src/config.rs", "/w/b/src/config.rs", "/w/src/lib.rs"]);
+        let (unused, steps) = search_configs(&configs, |removed| {
+            let used = removed.contains(&id(1));
+            used.then(|| about_config("/w/b/src/user/mod.rs"))
+                .into_iter()
+                .collect()
+        });
+        assert_eq!(unused, ids(&[0, 2]));
+        assert_eq!(steps, [Step::Restored, Step::Compiled]);
+    }
+
+    #[test]
+    fn a_type_that_is_not_the_nearest_is_restored_in_the_next_round() {
+        let configs = configs(&["/w/a/src/config.rs", "/w/b/src/config.rs"]);
+        let (unused, steps) = search_configs(&configs, |removed| {
+            let used = removed.contains(&id(1));
+            used.then(|| about_config("/w/a/src/lib.rs"))
+                .into_iter()
+                .collect()
+        });
+        assert_eq!(unused, ids(&[]));
+        assert_eq!(steps, [Step::Restored, Step::Restored]);
+    }
+
+    #[test]
+    fn an_error_in_a_macro_is_at_the_call_of_the_macro() {
+        let configs = configs(&["/w/a/src/config.rs", "/w/b/src/config.rs"]);
+        let (unused, _) = search_configs(&configs, |removed| {
+            let mut e = about_config("/rustc/0/library/core/src/macros/mod.rs");
+            let call = about_config("/w/b/src/lib.rs").spans.remove(0);
+            e.spans[0].expansion = Some(Box::new(crate::check::Expansion { span: call }));
+            let used = removed.contains(&id(1));
+            used.then_some(e).into_iter().collect()
+        });
+        assert_eq!(unused, ids(&[0]));
+    }
+
+    #[test]
+    fn types_that_nothing_tells_apart_are_tried_again_in_the_end() {
+        // 0 and 1 are in one file, and 3 is only needed while 0 is there.
+        let mut four = candidates(4);
+        for candidate in &mut four[..2] {
+            candidate.type_name = "Config".into();
+        }
+        let (unused, steps) = search_configs(&four, |removed| {
+            if removed.contains(&id(1)) {
+                vec![about_config("/w/src/lib.rs")]
+            } else if removed.contains(&id(3)) && !removed.contains(&id(0)) {
+                vec![error("`T3` doesn't implement `Clone`".into())]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(unused, ids(&[0, 2, 3]));
+        assert_eq!(steps[..2], [Step::RestoredByName, Step::Restored]);
+        assert!(steps.len() <= 8, "{steps:?}");
+    }
+
     /// Searches a copy of a fixture with the real compiler and compares with `unused.txt`.
     fn fixture_gives_its_answer(name: &str) {
         let copy = testutil::copy_of(name, &format!("solve-{name}"));
@@ -789,6 +968,7 @@ mod tests {
         fixture_helpers: "helpers",
         fixture_not_candidates: "not-candidates",
         fixture_same_name: "same-name",
+        fixture_names_apart: "names-apart",
         fixture_serde: "serde",
         fixture_targets: "targets",
         fixture_third_party: "third-party",
@@ -806,6 +986,6 @@ mod tests {
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 20);
+        assert_eq!(testutil::fixtures().len(), 21);
     }
 }

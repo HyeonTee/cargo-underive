@@ -17,6 +17,7 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `helpers` | `#[default]` goes with `Default` |
 | `serde` | `Serialize`, `Deserialize` and `#[serde(...)]` on types and fields |
 | `same-name` | Two types with one name, told apart by the file the error shows (ADR-0002) |
+| `names-apart` | Types with one name where the error shows no defining file: told apart by how near they are to the error (ADR-0002) |
 | `generic` | Type and lifetime parameters, and a type parameter with a default, which an error leaves out |
 | `visibility` | A publishable crate: `pub` types are not candidates (ADR-0003) |
 | `workspace` | Three members, one publishable, with uses across crates |

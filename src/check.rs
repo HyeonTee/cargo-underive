@@ -50,6 +50,26 @@ pub struct Span {
     pub suggestion_applicability: Option<String>,
     #[serde(default)]
     pub text: Vec<SpanText>,
+    /// For a span in the code that a macro wrote, where the macro is called.
+    #[serde(default)]
+    pub expansion: Option<Box<Expansion>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Expansion {
+    pub span: Span,
+}
+
+impl Span {
+    /// The place in the source that this span comes from: itself, or the call of the
+    /// outermost macro it was written by.
+    pub fn call_site(&self) -> &Span {
+        let mut span = self;
+        while let Some(expansion) = &span.expansion {
+            span = &expansion.span;
+        }
+        span
+    }
 }
 
 /// One source line that a span touches.
@@ -787,9 +807,15 @@ fn sources_in_dep_info(text: &str) -> Vec<PathBuf> {
 
 /// rustc names a file of the workspace relative to the workspace root.
 fn make_absolute(diagnostic: &mut Diagnostic, root: &Path) {
-    for span in &mut diagnostic.spans {
-        if span.file_name.is_relative() {
-            span.file_name = root.join(&span.file_name);
+    for mut span in &mut diagnostic.spans {
+        loop {
+            if span.file_name.is_relative() {
+                span.file_name = root.join(&span.file_name);
+            }
+            match &mut span.expansion {
+                Some(expansion) => span = &mut expansion.span,
+                None => break,
+            }
         }
     }
     for child in &mut diagnostic.children {

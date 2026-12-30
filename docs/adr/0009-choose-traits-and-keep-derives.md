@@ -43,7 +43,7 @@ It also kept the report out of CI. The exit code is 1 while anything is unused, 
 ## Consequences
 
 - A workspace can hold itself to an exit code of 0 in CI: skip the traits it keeps as a rule, and mark the single derives it wants.
-- With `--skip Debug,Eq,Copy` the reports get much shorter: 2 where it was 36 in `fd`, 31 where it was 158 in `ripgrep`, 28 where it was 44 in `just`. Part of that is what the skipped derives hold in place, mostly `PartialEq` under `Eq` and `Clone` under `Copy`.
+- With `--skip Debug,Eq,Copy` the reports get much shorter: 2 where it is 36 in `fd`, 31 where it is 162 in `ripgrep`, 32 where it is 48 in `just`. Part of that is what the skipped derives hold in place, mostly `PartialEq` under `Eq` and `Clone` under `Copy`.
 - A report made with a selection is not the whole answer, and the JSON says which traits were checked, in `traits`.
 - The comment is text. The compiler does not check it, so a wrong one is found only by the warnings above, and only when cargo-underive runs.
 - A formatter that moves a comment away from its attribute turns the keep comment off. rustfmt leaves both places alone.
