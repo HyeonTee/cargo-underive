@@ -336,7 +336,7 @@ fn json_is_the_only_thing_on_standard_output() {
     let json = lines[0];
     assert!(
         json.starts_with(
-            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"left_out_for_platform":[],"rounds":"#
+            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"left_out_for_platform":[],"public_left_alone":0,"rounds":"#
         ),
         "{json}"
     );
@@ -1447,4 +1447,37 @@ pub fn f() {
     let run = copy.underive(&["--allow-dirty"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.stdout, "there are no derives to check\n");
+}
+
+#[test]
+fn the_derives_on_the_public_types_of_a_library_are_counted() {
+    let copy = Copy::of("visibility", "public-count");
+    let run = copy.underive(&["--allow-dirty", "--json"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "4 derives are left alone, since a public type of a library may be used outside"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains(r#""public_left_alone":4"#),
+        "{}",
+        run.stdout
+    );
+    // Only the traits that are checked count.
+    let only = copy.underive(&["--allow-dirty", "--only", "Clone"]);
+    assert!(
+        only.stderr.contains("2 derives are left alone"),
+        "{}",
+        only.stderr
+    );
+
+    // With `publish = false` they are checked, and there is nothing to say.
+    let manifest = copy.read("Cargo.toml");
+    let closed = manifest.replace("[package]\n", "[package]\npublish = false\n");
+    std::fs::write(copy.path().join("Cargo.toml"), closed).unwrap();
+    let run = copy.underive(&["--allow-dirty"]);
+    assert!(!run.stderr.contains("left alone"), "{}", run.stderr);
 }

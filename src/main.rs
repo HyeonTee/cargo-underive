@@ -284,7 +284,13 @@ fn run(args: &Args) -> Result<bool, String> {
     candidates.retain(|c| selection.includes(c.tr));
     let mut left_alone = workspace.left_alone(&baseline.seen);
     left_alone.retain(|(c, _)| selection.includes(c.tr));
-    for why in [LeftAlone::Deref, LeftAlone::SerdeAttributes] {
+    let public = left_alone.iter();
+    let public = public.filter(|(_, why)| *why == LeftAlone::Public).count();
+    for why in [
+        LeftAlone::Public,
+        LeftAlone::Deref,
+        LeftAlone::SerdeAttributes,
+    ] {
         let derives = left_alone.iter().filter(|(_, reason)| *reason == why);
         let types: Vec<&str> = derives.map(|(c, _)| c.type_name.as_str()).collect();
         if let Some(text) = report::left_alone(&types, &why) {
@@ -332,6 +338,7 @@ fn run(args: &Args) -> Result<bool, String> {
         unused: Vec::new(),
         kept_for_warnings: Vec::new(),
         left_out_for_platform: left_out.sites,
+        public_left_alone: public,
     };
     if candidates.is_empty() {
         if args.json {

@@ -2,6 +2,10 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- A run says how many derives it did not check because they are on a public type of a library, which other crates may use. The JSON has the number in `public_left_alone`.
+
 ## 0.10.0 (2026-12-30)
 
 - A derive with methods, such as `Clone`, `Ord` or `Hash`, on a type that implements `Deref` is left alone. Without it, a call went to the type behind the `Deref` and still compiled, so `--fix` could change what a program does: a list was sorted by one field where it was sorted by two.

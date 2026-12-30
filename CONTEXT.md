@@ -19,7 +19,7 @@ A derive that cargo-underive is allowed to remove. A derive that is out of scope
 _Avoid_: target
 
 **Left alone**:
-Said of a derive that is not a candidate because a compile without it can succeed and mean something else: a method would be looked up in the type that its type derefs to, or another macro would miss a `#[serde(...)]` attribute.
+Said of a derive that is not a candidate because a compile without it does not tell whether it is used. It is on a public type of a crate that is not closed, or the compile can succeed and mean something else: a method would be looked up in the type that its type derefs to, or another macro would miss a `#[serde(...)]` attribute.
 _Avoid_: skipped, ignored
 
 **Checked trait**:

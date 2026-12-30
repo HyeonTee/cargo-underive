@@ -101,7 +101,7 @@ pub fn kept(kept: &[(&Candidate, &str)], base: &Path, clippy: bool) -> String {
     out
 }
 
-/// The line about derives that a compile cannot judge (ADR-0014). `types` has the name of
+/// The line about derives that a compile cannot judge (ADR-0003, ADR-0014). `types` has the name of
 /// the type of each, in source order. Three names are shown at most.
 pub fn left_alone(types: &[&str], why: &LeftAlone) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
@@ -116,6 +116,12 @@ pub fn left_alone(types: &[&str], why: &LeftAlone) -> Option<String> {
         n => format!("{n} derives are left alone"),
     };
     let why = match why {
+        // Most types of a library are public, so their names would say little.
+        LeftAlone::Public => {
+            return Some(format!(
+                "{derives}, since a public type of a library may be used outside the workspace"
+            ));
+        }
         LeftAlone::Deref => {
             "without it, a call could go to the type that the type derefs to and still compile"
         }
@@ -160,6 +166,9 @@ pub struct Result<'a> {
     pub kept_for_warnings: Vec<(&'a Candidate, &'a str)>,
     /// The places that are compiled for no platform that was checked (ADR-0012).
     pub left_out_for_platform: Vec<&'a Site>,
+    /// How many derives were left alone for being on a public type of a library that other
+    /// crates may use (ADR-0003).
+    pub public_left_alone: usize,
 }
 
 /// The result as one JSON object. The files are relative to the workspace root, with `/`
@@ -225,6 +234,7 @@ pub fn json(result: &Result) -> String {
         "unused": unused,
         "kept_for_warnings": kept_for_warnings,
         "left_out_for_platform": left_out_for_platform,
+        "public_left_alone": result.public_left_alone,
     })
     .to_string()
 }
@@ -318,6 +328,7 @@ crates/a/src/lib.rs:8  주문      Clone
             unused: all.iter().take(1).collect(),
             kept_for_warnings: vec![(&all[1], "field `id` is never read")],
             left_out_for_platform: vec![&site],
+            public_left_alone: 3,
         };
         let value: serde_json::Value = serde_json::from_str(&json(&result)).unwrap();
         assert_eq!(
@@ -346,6 +357,7 @@ crates/a/src/lib.rs:8  주문      Clone
                         "condition": "#[cfg(all(windows, feature = \"tls\"))]",
                     },
                 ],
+                "public_left_alone": 3,
             })
         );
         assert!(!json(&result).contains('\n'));

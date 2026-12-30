@@ -119,7 +119,7 @@ While it runs, the original files are also in the target directory. If the proce
 
 - The standard derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) and serde's `Serialize` and `Deserialize`. Other derives are never touched.
 - `#[serde(...)]` and `#[default]` are removed together with the last derive they belong to.
-- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false` that no package outside the workspace uses, and in the files that are only part of a binary, a test, an example or a benchmark, public types too.
+- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. The run says how many derives that leaves out. In a crate with `publish = false` that no package outside the workspace uses, and in the files that are only part of a binary, a test, an example or a benchmark, public types too.
 
 A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 
@@ -208,11 +208,12 @@ The compiler answers whether the code compiles, and not whether it does the same
   ],
   "left_out_for_platform": [
     { "file": "src/sys.rs", "line": 40, "condition": "#[cfg(windows)]" }
-  ]
+  ],
+  "public_left_alone": 0
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them. `left_out_for_platform` has the places that are compiled for no platform that was checked, which the warning above is about.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them. `left_out_for_platform` has the places that are compiled for no platform that was checked, which the warning above is about. `public_left_alone` is how many derives were not checked because they are on a public type of a library that other crates may use.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

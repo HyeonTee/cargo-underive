@@ -101,9 +101,12 @@ pub struct UsedOutside {
     pub by: PathBuf,
 }
 
-/// Why a derive is left alone that would be a candidate otherwise (ADR-0014).
+/// Why a derive is left alone that would be a candidate otherwise (ADR-0003, ADR-0014).
 #[derive(PartialEq)]
 pub enum LeftAlone {
+    /// The type is `pub` in a library of a crate that is not closed, so code that is not in
+    /// the workspace may use the derive (ADR-0003).
+    Public,
     /// The type implements `Deref`, and a method of the trait would be looked up in the
     /// type it derefs to.
     Deref,
@@ -486,7 +489,8 @@ impl Workspace {
             .collect()
     }
 
-    /// The derives that would be candidates if a compile could tell whether they are used.
+    /// The derives that would be candidates if a compile could tell for certain whether they
+    /// are used, each with why it cannot.
     pub fn left_alone(&self, seen: &Seen) -> Vec<(Candidate, LeftAlone)> {
         let examined = self.examine(seen).into_iter();
         examined
@@ -509,7 +513,7 @@ impl Workspace {
                 // A file that is in no library target has no users outside its package.
                 let in_library = seen.in_libraries.contains(&file.path);
                 let closed = file.closed || !in_library;
-                if !was_seen || (decl.public && !closed) {
+                if !was_seen {
                     continue;
                 }
                 for (attr, derive_attr) in decl.derive_attrs.iter().enumerate() {
@@ -518,7 +522,9 @@ impl Workspace {
                             && !derived.kept
                         {
                             let of_serde = matches!(handled, Trait::Serialize | Trait::Deserialize);
-                            let left_alone = if decl.shares_serde && of_serde {
+                            let left_alone = if decl.public && !closed {
+                                Some(LeftAlone::Public)
+                            } else if decl.shares_serde && of_serde {
                                 Some(LeftAlone::SerdeAttributes)
                             } else if handled.has_a_method() && self.derefs.contains(&decl.name) {
                                 Some(LeftAlone::Deref)

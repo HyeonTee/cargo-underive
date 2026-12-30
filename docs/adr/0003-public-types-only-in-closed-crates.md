@@ -20,6 +20,7 @@ Whether a derive on a public type is a candidate depends on whether its crate ca
 - A package without a library target is closed as well, whatever its `publish` says. Other crates can only depend on a library, so a package of binaries, tests, examples and benchmarks has no users outside itself, even when it is published for `cargo install`. (Added in 0.2. In 0.1 such a package followed the `publish` rule alone.)
 - In a package with a library and other targets, a file that is in no library target is treated the same way: the public types in `src/main.rs` and in the modules only the binary declares are candidates. Which files a target is built from is read from the compiler's dependency files after the first compile, in every check configuration. A file that the library and the binary both declare is part of the library. (Added in 0.3. In 0.2 such a package followed the `publish` rule for all its files.)
 - A file the library declares only under a condition that holds in no check configuration, such as a platform, and that a binary declares as well, is taken for the binary's alone.
+- A run says how many derives it leaves alone because they are on a public type of a library, and the JSON has the number in `public_left_alone`.
 
 ## Alternatives considered
 
