@@ -29,4 +29,5 @@ Each directory is a small Cargo package or workspace with a known answer. They a
 | `third-party` | A derive that is out of scope and what it needs |
 | `warnings` | Derives without which the crate compiles with a new warning: a clone of a reference, a field only a derive reads, a variant only a derive builds, a lint the crate turned on; a warning that was there before (ADR-0008) |
 | `clippy` | Derives without which only clippy warns (a method that takes `self`, `Eq` next to `PartialEq`, an argument by value): unused here, and kept by a search with `--clippy` (ADR-0010) |
+| `other-answers` | Derives whose removal compiles and means something else, which are not candidates: on a type that implements `Deref`, and next to a derive that may read `#[serde(...)]` (ADR-0014) |
 | `doc-tests` | Derives that only a doc test uses; doc tests that are not run, ignored, or fail when they are not run (ADR-0007) |

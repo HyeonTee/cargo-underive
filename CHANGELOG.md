@@ -4,6 +4,11 @@ Notable changes to cargo-underive. It follows [Semantic Versioning](https://semv
 
 ## Unreleased
 
+- A derive with methods, such as `Clone`, `Ord` or `Hash`, on a type that implements `Deref` is left alone. Without it, a call went to the type behind the `Deref` and still compiled, so `--fix` could change what a program does: a list was sorted by one field where it was sorted by two.
+- `Serialize` and `Deserialize` are left alone on a type with `#[serde(...)]` attributes next to another derive or attribute macro. The attributes went with the last serde derive, and `ts-rs` or `schemars`, which read them too, then generated other names.
+- A public type of a crate with `publish = false` is left alone when a package outside the workspace uses the crate by its path, such as `fuzz/`. Its uses are not compiled, and the derives they need were reported.
+- A type that is declared in a block, a `let`, a match arm or a field under a `#[cfg(...)]` that is not compiled is no longer reported. The condition was read on items and methods only.
+- The README says what a compile cannot see, and to run the tests after `--fix`. It said that a derive that is used is never reported, which was too much.
 - When a run is killed in a way it cannot catch (SIGKILL, out of memory, power loss), the next run puts the source files back. The original content was only in memory, so the files stayed without their derives, and with `--allow-dirty` that was mixed with uncommitted work. The originals are now also in the target directory while a run edits files.
 - A source file that is saved by somebody else while a run is going on is no longer written over. The run stops, puts the other files back, leaves that one as it is, and says where its content from before the run is.
 - Ctrl-C while `--fix` removes unused imports puts those imports back. They could stay removed from a workspace that needs them, and the message said that they had not been removed.

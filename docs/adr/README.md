@@ -37,3 +37,4 @@ The words used in the ADRs are defined in [`CONTEXT.md`](../../CONTEXT.md).
 | [0011](0011-check-configurations-in-cargo-toml.md) | The check configurations of a workspace can be written in Cargo.toml | Accepted |
 | [0012](0012-say-when-code-is-compiled-for-no-checked-platform.md) | Say when code is compiled for no platform that is checked | Accepted |
 | [0013](0013-keep-the-originals-on-disk.md) | Keep the originals on disk during a search, and never write over a change by somebody else | Accepted |
+| [0014](0014-leave-alone-what-a-compile-cannot-judge.md) | Leave a derive alone when a compile without it can mean something else | Accepted |

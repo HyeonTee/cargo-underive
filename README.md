@@ -29,8 +29,8 @@ What it finds in six command-line tools, at the commits named:
 |---|---:|---:|---:|
 | [fd](https://github.com/sharkdp/fd) at `d5e5384` | 74 | 36 | 2 |
 | [hyperfine](https://github.com/sharkdp/hyperfine) at `c516152` | 100 | 46 | 22 |
-| [just](https://github.com/casey/just) at `49b3ff4` | 433 | 44 | 28 |
-| [ripgrep](https://github.com/BurntSushi/ripgrep) at `496a9db` | 517 | 158 | 31 |
+| [just](https://github.com/casey/just) at `49b3ff4` | 426 | 44 | 28 |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) at `496a9db` | 514 | 158 | 31 |
 | [tokei](https://github.com/XAMPPRocky/tokei) at `v15.0.0` | 31 | 22 | 6 |
 | [zoxide](https://github.com/ajeetdsouza/zoxide) at `v0.11.0` | 38 | 29 | 8 |
 
@@ -107,7 +107,7 @@ With the traits a workspace keeps as a rule left out and the exceptions marked, 
 
 ## How it works
 
-It removes every candidate derive, runs `cargo check --workspace --all-targets`, and puts back the derives the compiler's errors ask for. It repeats that until the workspace compiles. What is still removed is unused. A set of derives is reported only after a compile without exactly that set has succeeded, so a derive that is used is never reported.
+It removes every candidate derive, runs `cargo check --workspace --all-targets`, and puts back the derives the compiler's errors ask for. It repeats that until the workspace compiles. What is still removed is unused. A set of derives is reported only after a compile without exactly that set has succeeded, so removing it does not break what was compiled. That is not quite the same as "nothing uses it": see [What it cannot see](#what-it-cannot-see), and run your tests after `--fix`.
 
 `cargo check` does not compile doc tests, so they are compiled as well when a removed derive is one they can use: a derive on a `pub` type of a library. They are compiled and not run. That builds the libraries once, which a workspace without such types does not pay for.
 
@@ -119,7 +119,7 @@ While it runs, the original files are also in the target directory. If the proce
 
 - The standard derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) and serde's `Serialize` and `Deserialize`. Other derives are never touched.
 - `#[serde(...)]` and `#[default]` are removed together with the last derive they belong to.
-- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false`, and in the files that are only part of a binary, a test, an example or a benchmark, public types too.
+- In a library that can be published, only types that are not `pub`: a public type's derives may be used by other crates. In a crate with `publish = false` that no package outside the workspace uses, and in the files that are only part of a binary, a test, an example or a benchmark, public types too.
 
 A workspace with features is compiled twice in each round: with the default features and with all of them. A derive is unused only if both compile without it, so one that is only used behind a feature is kept. `--features` and `--no-default-features` add more compiles, for uses that only show with a certain feature off.
 
@@ -157,6 +157,11 @@ It leaves alone what those compiles cannot answer for:
 - derives inside macros and behind `cfg_attr`;
 - uses that are not checked by the compiler, such as a `Debug` output that a person reads in a log. `Debug` on a type nothing formats is reported as unused; if you want it for debugging, skip the trait or mark the derive (see "Choosing what is checked").
 
+It also leaves alone the derives whose removal can compile and mean something else, and says on which types they are:
+
+- on a type that implements `Deref`, the traits with methods, such as `Clone`, `Ord` and `Hash`. Without the derive, `a.cmp(b)` compares what the types deref to;
+- `Serialize` and `Deserialize` on a type with `#[serde(...)]` attributes, next to another derive or attribute macro. `ts-rs` and `schemars` read those attributes too.
+
 `--fix` also removes the imports that the removed derives leave unused, such as `use serde::Serialize;`. An import that was unused before is not touched.
 
 Warnings that are errors (`#![deny(warnings)]`, `RUSTFLAGS="-D warnings"`) do not get in the way: while it compiles, the lints of the workspace's crates are capped at warnings.
@@ -171,6 +176,15 @@ src/table.rs:5  Table  PartialEq  field `loaded` is never read
 Here nothing compares two tables, and the derived `PartialEq` is the only code that reads `loaded`. The derive goes once the field does. The lints are looked at as the workspace has set them.
 
 That covers the compiler's own lints. If the workspace holds itself to clippy as well, run `cargo underive --clippy`, or write `clippy = true` in the `underive` table of `Cargo.toml`. The workspace is then compiled with `cargo clippy`, and a derive is also kept when clippy warns without it: `Copy` on a type that has a `to_*` method taking `self`, for one.
+
+## What it cannot see
+
+The compiler answers whether the code compiles, and not whether it does the same. After `--fix`, run your tests. These uses are not seen:
+
+- `r.to_owned()` on a reference: without `Clone` it gives the reference back, and the code may still compile. For `r.clone()` the compiler warns, and the derive is kept;
+- a macro that picks its code by whether a trait is implemented, and an `impl Deref` that a macro writes;
+- code that is not compiled: another platform or feature set (see above), and test cases that a test compiles itself, as `trybuild` does;
+- a package outside the workspace's directories that uses a crate with `publish = false` by its path. One inside them, such as `fuzz/` or a package in `exclude`, is found, and the public types it can use are left alone.
 
 ## JSON
 

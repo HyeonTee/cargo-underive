@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// How long a lock is waited for before another run is taken to have it.
+const LOCK_PATIENCE: Duration = Duration::from_millis(500);
 
 /// The files that a run has edited or is about to edit.
 ///
@@ -321,12 +325,21 @@ impl Files {
             .write(true)
             .open(self.dir.join("lock"))
             .map_err(|e| self.unusable(e))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(FilesError::Busy),
-            // Some network file systems have no locks. cargo goes on without one as well.
-            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
-            Err(TryLockError::Error(e)) => return Err(self.unusable(e)),
+        // A process that is being started has a copy of every open file of the one that
+        // starts it, for a moment, and with it the lock. So the lock of a run that has just
+        // ended can still seem to be taken.
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_PATIENCE => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => return Err(FilesError::Busy),
+                // Some network file systems have no locks. cargo goes on without one too.
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => break,
+                Err(TryLockError::Error(e)) => return Err(self.unusable(e)),
+            }
         }
         self.lock = Some(file);
         Ok(())
@@ -407,6 +420,10 @@ impl Drop for Files {
     fn drop(&mut self) {
         if !self.held.is_empty() {
             self.restore();
+        }
+        // Closing the file is not enough while a child process still has a copy of it.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
         }
     }
 }

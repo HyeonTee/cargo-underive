@@ -1398,3 +1398,53 @@ fn a_member_outside_the_root_must_be_clean_too() {
         dirty.stderr
     );
 }
+
+#[test]
+fn a_derive_that_a_compile_cannot_judge_is_left_alone_and_named() {
+    let copy = Copy::of("other-answers", "left-alone");
+    let run = copy.underive(&["--fix", "--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let source = copy.read("src/lib.rs");
+    assert!(source.contains("#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]"));
+    assert!(source.contains("#[derive(Debug, serde::Serialize, serde::Deserialize, thiserror"));
+    // `#[serde(...)]` stays on `Shared` and goes from `Alone`.
+    assert_eq!(source.matches("rename_all = ").count(), 1);
+    let lines: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.contains("left alone"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert!(lines[0].starts_with("6 derives are left alone") && lines[0].ends_with(": Item"));
+    assert!(lines[1].starts_with("2 derives are left alone") && lines[1].ends_with(": Shared"));
+
+    // Traits that are not checked are not counted.
+    let only = copy.underive(&["--only", "Hash", "--allow-dirty"]);
+    assert!(
+        only.stderr.contains("1 derive is left alone"),
+        "{}",
+        only.stderr
+    );
+}
+
+#[test]
+fn a_type_in_a_block_that_is_not_compiled_is_not_reported() {
+    let copy = Copy::of("basic", "cfg-block");
+    let source = "\
+#[cfg(not(all()))]
+pub fn never() {}
+
+pub fn f() {
+    #[cfg(not(all()))]
+    {
+        #[derive(Clone)]
+        struct Gone;
+        let _ = Gone.clone();
+    }
+}
+";
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+    let run = copy.underive(&["--allow-dirty"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "there are no derives to check\n");
+}

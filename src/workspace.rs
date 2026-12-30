@@ -87,6 +87,28 @@ pub struct Workspace {
     /// For each type that has type parameters with defaults, the names of the types in
     /// them. The types of the workspace are told apart by name alone here.
     pub defaults: BTreeMap<String, BTreeSet<String>>,
+    /// The names of the types that implement `Deref` (ADR-0014).
+    pub derefs: BTreeSet<String>,
+    /// The members whose public types are left alone although they are not published,
+    /// since a package outside the workspace uses them (ADR-0003).
+    pub used_outside: Vec<UsedOutside>,
+}
+
+/// A member that a package outside the workspace depends on, by a path.
+pub struct UsedOutside {
+    pub member: String,
+    /// The `Cargo.toml` of the package outside.
+    pub by: PathBuf,
+}
+
+/// Why a derive is left alone that would be a candidate otherwise (ADR-0014).
+#[derive(PartialEq)]
+pub enum LeftAlone {
+    /// The type implements `Deref`, and a method of the trait would be looked up in the
+    /// type it derefs to.
+    Deref,
+    /// Another macro on the type may read the `#[serde(...)]` attributes that go with it.
+    SerdeAttributes,
 }
 
 #[derive(Debug)]
@@ -126,6 +148,7 @@ const PACKAGE_TABLE: &str = "package.metadata.underive";
 
 #[derive(Deserialize)]
 struct Package {
+    name: String,
     manifest_path: PathBuf,
     /// `null` when the crate can be published anywhere, `[]` for `publish = false`.
     publish: Option<Vec<String>>,
@@ -133,9 +156,19 @@ struct Package {
     targets: Vec<Target>,
     #[serde(default)]
     features: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
     /// `[package.metadata]`, `null` without one.
     #[serde(default)]
     metadata: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    /// `dev` or `build`, and `null` for the others.
+    kind: Option<String>,
+    /// The directory of the package, for a dependency by path.
+    path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -147,15 +180,17 @@ struct Target {
 impl Package {
     /// Nothing outside the workspace can use the types of this package (ADR-0003).
     fn closed(&self) -> bool {
-        let unpublished = self.publish.as_ref().is_some_and(|to| to.is_empty());
         // Other crates can only depend on a library.
-        let no_library = |target: &Target| {
-            !target
-                .kind
-                .iter()
-                .any(|kind| crate::check::is_library_kind(kind))
-        };
-        unpublished || (!self.targets.is_empty() && self.targets.iter().all(no_library))
+        self.unpublished() || (!self.targets.is_empty() && !self.has_library())
+    }
+
+    fn unpublished(&self) -> bool {
+        self.publish.as_ref().is_some_and(|to| to.is_empty())
+    }
+
+    fn has_library(&self) -> bool {
+        let mut kinds = self.targets.iter().flat_map(|target| &target.kind);
+        kinds.any(|kind| crate::check::is_library_kind(kind))
     }
 }
 
@@ -170,22 +205,119 @@ pub struct Location {
     metadata: Metadata,
 }
 
-impl Location {
-    /// Finds the workspace that `dir` is in.
-    pub fn find(dir: &Path) -> Result<Location, WorkspaceError> {
+impl Metadata {
+    /// Asks cargo about the workspace that `dir` is in, or the one of `manifest`.
+    fn of(dir: &Path, manifest: Option<&Path>) -> Result<Metadata, WorkspaceError> {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-        let output = Command::new(cargo)
+        let mut command = Command::new(cargo);
+        command
             .current_dir(dir)
             .args(["metadata", "--no-deps", "--format-version", "1"])
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        if let Some(manifest) = manifest {
+            command.arg("--manifest-path").arg(manifest);
+        }
+        let output = command
             .output()
             .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(WorkspaceError::Metadata(stderr.trim().to_owned()));
         }
-        let metadata: Metadata = serde_json::from_slice(&output.stdout)
-            .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
+        serde_json::from_slice(&output.stdout).map_err(|e| WorkspaceError::Metadata(e.to_string()))
+    }
+}
+
+/// The `Cargo.toml` files under `dir` that may name a package outside their own directory.
+/// Build output, hidden directories and links are not followed.
+fn manifests_that_reach_out(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    // A directory that cannot be read has nothing to say.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if name != "target" && name != "node_modules" && !name.starts_with('.') {
+                manifests_that_reach_out(&entry.path(), out);
+            }
+        } else if name == "Cargo.toml"
+            && let Ok(text) = std::fs::read_to_string(entry.path())
+            && text
+                .lines()
+                .any(|line| line.contains("path") && line.contains(".."))
+        {
+            out.insert(entry.path());
+        }
+    }
+}
+
+impl Location {
+    /// The members that a package outside the workspace can use, each with that package:
+    /// the ones it depends on by a path, and the members those depend on in turn, since
+    /// their types can show in the API. Such a package is an `exclude`d one, or has a
+    /// workspace of its own, as `cargo fuzz` makes it.
+    ///
+    /// Only packages under the directories of this workspace are found.
+    fn used_outside(&self) -> Result<BTreeMap<PathBuf, UsedOutside>, WorkspaceError> {
+        let mut used: BTreeMap<PathBuf, UsedOutside> = BTreeMap::new();
+        // Nothing to find out where no member is closed and a library.
+        let packages = &self.metadata.packages;
+        if !packages.iter().any(|p| p.unpublished() && p.has_library()) {
+            return Ok(used);
+        }
+        let mut members: BTreeMap<PathBuf, &Package> = BTreeMap::new();
+        for package in packages {
+            members.insert(resolve(&package.manifest_path)?, package);
+        }
+        let mut manifests = BTreeSet::new();
+        manifests_that_reach_out(&self.root, &mut manifests);
+        for dir in &self.outside {
+            manifests_that_reach_out(dir, &mut manifests);
+        }
+        let mut asked: BTreeSet<PathBuf> = BTreeSet::new();
+        for manifest in manifests {
+            if members.contains_key(&manifest) || asked.contains(&manifest) {
+                continue;
+            }
+            // A package that cargo cannot read does not compile, and so uses nothing.
+            let Ok(metadata) = Metadata::of(&self.root, Some(&manifest)) else {
+                continue;
+            };
+            for package in &metadata.packages {
+                let Ok(by) = resolved(&package.manifest_path) else {
+                    continue;
+                };
+                asked.insert(by.clone());
+                if members.contains_key(&by) {
+                    continue;
+                }
+                let mut next: Vec<&Dependency> = package.dependencies.iter().collect();
+                while let Some(dependency) = next.pop() {
+                    let Some(path) = &dependency.path else {
+                        continue;
+                    };
+                    let Ok(path) = resolved(&path.join("Cargo.toml")) else {
+                        continue;
+                    };
+                    if let Some(member) = members.get(&path)
+                        && !used.contains_key(&path)
+                    {
+                        let member_of = UsedOutside {
+                            member: member.name.clone(),
+                            by: by.clone(),
+                        };
+                        used.insert(path, member_of);
+                        let not_dev = |d: &&Dependency| d.kind.as_deref() != Some("dev");
+                        next.extend(member.dependencies.iter().filter(not_dev));
+                    }
+                }
+            }
+        }
+        Ok(used)
+    }
+
+    /// Finds the workspace that `dir` is in.
+    pub fn find(dir: &Path) -> Result<Location, WorkspaceError> {
+        let metadata = Metadata::of(dir, None)?;
         let root = resolve(&metadata.workspace_root)?;
         let mut outside: Vec<PathBuf> = Vec::new();
         for package in &metadata.packages {
@@ -217,14 +349,20 @@ impl Workspace {
 
     /// Reads the workspace: every `.rs` file under each member's directory.
     pub fn read(location: Location) -> Result<Workspace, WorkspaceError> {
+        let mut outside = location.used_outside()?;
+        let mut used_outside = Vec::new();
         let Location { root, metadata, .. } = location;
         let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
         for package in &metadata.packages {
-            let closed = package.closed();
+            let manifest = resolve(&package.manifest_path)?;
+            let mut closed = package.closed();
+            if closed && let Some(used) = outside.remove(&manifest) {
+                closed = false;
+                used_outside.push(used);
+            }
             let package_dir = package.manifest_path.parent().unwrap_or(Path::new("."));
             let mut paths = Vec::new();
             rust_files(&resolve(package_dir)?, true, &mut paths)?;
-            let manifest = resolve(&package.manifest_path)?;
             for path in paths {
                 found.entry(path).or_insert((closed, manifest.clone()));
             }
@@ -268,6 +406,7 @@ impl Workspace {
         let mut skipped = Vec::new();
         let mut platform_code = Vec::new();
         let mut defaults: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut derefs = BTreeSet::new();
         for (path, (closed, manifest)) in found {
             let source = match std::fs::read_to_string(&path) {
                 Ok(source) => source,
@@ -290,6 +429,7 @@ impl Workspace {
             for (name, names) in scanned.defaults {
                 defaults.entry(name).or_default().extend(names);
             }
+            derefs.extend(scanned.derefs);
             for (line, written, predicate) in scanned.platform_cfgs {
                 platform_code.push(Site {
                     file: path.clone(),
@@ -317,6 +457,8 @@ impl Workspace {
             stray,
             platform_code,
             defaults,
+            derefs,
+            used_outside,
         })
     }
 
@@ -333,11 +475,27 @@ impl Workspace {
     /// The candidates, in the order of the files and of the source.
     ///
     /// A derive is a candidate when its trait is handled, no keep comment asks for it to
-    /// stay, the compiles of the unchanged workspace are known to have seen it, and nothing
-    /// outside the workspace can use it. The traits that a run leaves out are taken from
-    /// these afterwards (ADR-0009).
+    /// stay, the compiles of the unchanged workspace are known to have seen it, nothing
+    /// outside the workspace can use it, and a compile without it can tell whether it is
+    /// used ([`LeftAlone`]). The traits that a run leaves out are taken from these
+    /// afterwards (ADR-0009).
     pub fn candidates(&self, seen: &Seen) -> Vec<Candidate> {
-        let mut candidates = Vec::new();
+        let examined = self.examine(seen).into_iter();
+        examined
+            .filter_map(|(candidate, left_alone)| left_alone.is_none().then_some(candidate))
+            .collect()
+    }
+
+    /// The derives that would be candidates if a compile could tell whether they are used.
+    pub fn left_alone(&self, seen: &Seen) -> Vec<(Candidate, LeftAlone)> {
+        let examined = self.examine(seen).into_iter();
+        examined
+            .filter_map(|(candidate, left_alone)| Some((candidate, left_alone?)))
+            .collect()
+    }
+
+    fn examine(&self, seen: &Seen) -> Vec<(Candidate, Option<LeftAlone>)> {
+        let mut examined = Vec::new();
         for (file_index, file) in self.files.iter().enumerate() {
             if !seen.compiled.contains(&file.path) {
                 continue;
@@ -359,7 +517,15 @@ impl Workspace {
                         if let Some(handled) = derived.handled
                             && !derived.kept
                         {
-                            candidates.push(Candidate {
+                            let of_serde = matches!(handled, Trait::Serialize | Trait::Deserialize);
+                            let left_alone = if decl.shares_serde && of_serde {
+                                Some(LeftAlone::SerdeAttributes)
+                            } else if handled.has_a_method() && self.derefs.contains(&decl.name) {
+                                Some(LeftAlone::Deref)
+                            } else {
+                                None
+                            };
+                            let candidate = Candidate {
                                 id: DeriveId {
                                     file: file_index,
                                     at: DeriveRef { ty, attr, tr },
@@ -369,13 +535,14 @@ impl Workspace {
                                 file: file.path.clone(),
                                 line: derive_attr.line,
                                 in_reach_of_doc_tests: decl.public && in_library,
-                            });
+                            };
+                            examined.push((candidate, left_alone));
                         }
                     }
                 }
             }
         }
-        candidates
+        examined
     }
 }
 
@@ -867,6 +1034,45 @@ mod tests {
         assert!(workspace.candidates(&seen).is_empty());
         seen.all_features = true;
         assert_eq!(names(&workspace.candidates(&seen)), ["Gated Clone"]);
+    }
+
+    #[test]
+    fn a_member_that_a_package_outside_uses_is_not_closed() {
+        let copy = testutil::copy_of("workspace", "workspace-outside");
+        let closed = |workspace: &Workspace| -> Vec<bool> {
+            workspace.files.iter().map(|file| file.closed).collect()
+        };
+        // app, core, shared.
+        let before = Workspace::load(&copy).unwrap();
+        assert_eq!(closed(&before), [true, false, true]);
+        assert!(before.used_outside.is_empty());
+
+        // As `cargo fuzz` makes it: a workspace of its own inside this one.
+        let fuzz = copy.join("fuzz");
+        std::fs::create_dir_all(fuzz.join("src")).unwrap();
+        std::fs::write(fuzz.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let manifest = |dependency: &str| {
+            format!(
+                "[package]\nname = \"fuzz\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 [workspace]\n[dependencies]\n{dependency}\n"
+            )
+        };
+        let shared = std::fs::read_to_string(copy.join("shared/Cargo.toml")).unwrap();
+        let name = shared.split('"').nth(1).unwrap();
+        let uses = manifest(&format!("{name} = {{ path = \"../shared\" }}"));
+        std::fs::write(fuzz.join("Cargo.toml"), uses).unwrap();
+        let after = Workspace::load(&copy).unwrap();
+        assert_eq!(closed(&after), [true, false, false]);
+        assert_eq!(after.used_outside.len(), 1);
+        assert_eq!(after.used_outside[0].member, name);
+        assert!(after.used_outside[0].by.ends_with("fuzz/Cargo.toml"));
+
+        // One that uses nothing of this workspace changes nothing.
+        std::fs::write(fuzz.join("Cargo.toml"), manifest("")).unwrap();
+        assert_eq!(
+            closed(&Workspace::load(&copy).unwrap()),
+            [true, false, true]
+        );
     }
 
     #[test]

@@ -15,8 +15,12 @@ An attribute that only has meaning while a certain derive is present, such as `#
 _Avoid_: inert attribute, derive attribute
 
 **Candidate**:
-A derive that cargo-underive is allowed to remove. A derive that is out of scope is not a candidate and is never touched: a trait it does not handle, a trait that is not checked in this run, a derive under a keep comment, a public type in a crate that is not closed, or code that no check configuration is known to compile (a file outside every target, or anything under a `#[cfg]` that asks for more than `test` and features).
+A derive that cargo-underive is allowed to remove. A derive that is out of scope is not a candidate and is never touched: a trait it does not handle, a trait that is not checked in this run, a derive under a keep comment, a public type in a crate that is not closed, a derive that is left alone, or code that no check configuration is known to compile (a file outside every target, or anything under a `#[cfg]` that asks for more than `test` and features).
 _Avoid_: target
+
+**Left alone**:
+Said of a derive that is not a candidate because a compile without it can succeed and mean something else: a method would be looked up in the type that its type derefs to, or another macro would miss a `#[serde(...)]` attribute.
+_Avoid_: skipped, ignored
 
 **Checked trait**:
 A handled trait whose derives a run looks at. Every handled trait is checked unless `--skip`, `--only` or the `underive` table of `Cargo.toml` says otherwise.
@@ -27,7 +31,7 @@ A comment on a derive attribute, `// underive: keep` or `// underive: keep Debug
 _Avoid_: marker, annotation, ignore comment
 
 **Closed crate**:
-A crate whose types cannot be used from outside the workspace: a package with `publish = false`, or a target that is not a library, such as a binary. Its public types are candidates too.
+A crate whose types are not used from outside the workspace: a package with `publish = false` that no package outside is found to depend on, or a target that is not a library, such as a binary. Its public types are candidates too.
 _Avoid_: internal crate, private crate
 
 ## Verdicts

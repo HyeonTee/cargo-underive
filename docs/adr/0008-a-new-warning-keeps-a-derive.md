@@ -47,7 +47,7 @@ A round succeeds only when it compiles without a warning that the unchanged work
 - For dead code, every derive of the type that reads fields is restored together, although one of them may be enough to keep the compiler quiet. Which one to keep would be a choice without a reason, and on eight projects no derive was kept that way: the four that were kept for dead code were each the only reader.
 - Up to 0.9.0 a field that is never read also kept `Default` and `Deserialize`, and a variant that is never constructed also kept the derives that read fields. Those were reported as used, with a warning they have nothing to do with.
 - A workspace with many warnings is searched as before: only what is beyond its own count matters.
-- A use that changes meaning without a warning is still not seen. `wrapper.clone()` on a type that derefs to another calls the other type's `clone` once the wrapper's is gone, and nothing warns.
+- A use that changes meaning without a warning is not seen by a compile. Where that is known to happen, the derive is left alone (ADR-0014).
 - A warning of clippy that appears after `--fix` is not prevented.
 
 ## Open questions

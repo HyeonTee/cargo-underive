@@ -14,6 +14,7 @@ Many workspaces, on the other hand, are split into crates only for structure. Th
 Whether a derive on a public type is a candidate depends on whether its crate can have users outside the workspace.
 
 - In a closed crate (first of all one with `publish = false` in its manifest), every derive in scope is a candidate, on public types too. The workspace is compiled as a whole, so uses from other member crates are seen.
+- A member with `publish = false` that a package outside the workspace depends on by a path is not closed, and neither are the members it depends on in turn. Such a package is one in `exclude`, or one with a workspace of its own, as `cargo fuzz` makes it. The packages under the workspace's directories are looked at, with `cargo metadata`, and the run names what it found. One that is elsewhere on the disk is not seen.
 - In any other crate, only derives on types that are not declared `pub` are candidates. `pub(crate)`, `pub(super)`, `pub(in ...)` and private types count as not public.
 - "Declared `pub`" is read from the type's own visibility keyword. Whether the type is actually reachable from the crate root is not computed: a `pub` type in a private module is treated as public.
 - A package without a library target is closed as well, whatever its `publish` says. Other crates can only depend on a library, so a package of binaries, tests, examples and benchmarks has no users outside itself, even when it is published for `cargo install`. (Added in 0.2. In 0.1 such a package followed the `publish` rule alone.)
@@ -26,6 +27,7 @@ Whether a derive on a public type is a candidate depends on whether its crate ca
 - **Always examine public types, with a warning**: it turns every run on a library into a list of proposed breaking changes.
 - **Compute real reachability from the crate root**: it would let a `pub` type in a private module be a candidate. It needs name resolution across re-exports and glob imports, which is a large amount of work for a small gain.
 - **A flag to opt in instead of reading `publish`**: the manifest already states the fact the decision depends on. A flag to override it (`--include-public`) can be added later without changing the default.
+- **Compile the packages outside the workspace as well**: a fuzz crate needs a nightly compiler and flags of its own, and each has its own lock file and target directory.
 
 ## Consequences
 

@@ -160,9 +160,15 @@ def closed_crate(path):
 def candidates(types, all_public=False):
     """ADR-0003: public types are candidates only where nothing outside the workspace can use them."""
     out = set()
+    sources = '\n'.join(mask(open(f).read()) for f in sorted({t.file for t in types}))
+    derefs = set(re.findall(r'\bDeref\s+for\s+(?:\w+::)*(\w+)', sources))
     for i, t in enumerate(types):
         if t.public and not all_public and not closed_crate(t.file): continue
+        # ADR-0014: another derive may read the serde attributes; a deref target may answer.
+        shared = any(h[0] == 'serde' for h in t.helpers) and any(last(tr) not in CAND for tr in t.traits)
         for tr in t.traits:
+            if shared and last(tr) in ('Serialize', 'Deserialize'): continue
+            if t.name in derefs and last(tr) not in ('Copy', 'Eq', 'Default', 'Deserialize'): continue
             if last(tr) in CAND: out.add((i, tr))
     return out
 

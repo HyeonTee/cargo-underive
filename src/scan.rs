@@ -80,6 +80,17 @@ impl Trait {
     }
 }
 
+impl Trait {
+    /// The trait has a method that takes `self`. On a type that derefs to another, a call
+    /// of it goes to the other type once the derive is gone (ADR-0014).
+    pub fn has_a_method(self) -> bool {
+        !matches!(
+            self,
+            Trait::Copy | Trait::Eq | Trait::Default | Trait::Deserialize
+        )
+    }
+}
+
 /// The kinds of helper attribute that are removed with their derive.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Helper {
@@ -154,6 +165,9 @@ pub struct TypeDecl {
     pub derive_attrs: Vec<DeriveAttr>,
     /// On the type, its fields, its variants and their fields.
     pub helpers: Vec<HelperAttr>,
+    /// It has a `#[serde(...)]` attribute, and a derive or an attribute macro that is not
+    /// handled and may read it as well (ADR-0014).
+    pub shares_serde: bool,
 }
 
 /// One `#[derive(...)]` attribute.
@@ -215,6 +229,9 @@ pub struct Scanned {
     /// Each type that has a type parameter with a default, as in `struct Plan<S = Step>`,
     /// with the names of the types in its defaults. An error shows `Plan<Step>` as `Plan`.
     pub defaults: Vec<(String, Vec<String>)>,
+    /// The names of the types that implement `Deref`, by an `impl` or by a derive with that
+    /// name (ADR-0014).
+    pub derefs: Vec<String>,
 }
 
 /// The types alone.
@@ -266,6 +283,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
         stray,
         platform_cfgs: Vec::new(),
         defaults: Vec::new(),
+        derefs: Vec::new(),
     };
     collector.visit_file(&file);
     for (line, asked) in &collector.comments {
@@ -281,6 +299,7 @@ pub fn scan_file(source: &str) -> Result<Scanned, ScanError> {
         stray: collector.stray,
         platform_cfgs: collector.platform_cfgs,
         defaults: collector.defaults,
+        derefs: collector.derefs,
     })
 }
 
@@ -387,6 +406,67 @@ struct Collector<'s> {
     stray: Vec<(usize, String)>,
     platform_cfgs: Vec<(usize, String, Predicate)>,
     defaults: Vec<(String, Vec<String>)>,
+    derefs: Vec<String>,
+}
+
+/// Whether this attribute of a type can belong to a macro that reads the other attributes
+/// of the type, `#[serde(...)]` among them: a derive that is not handled, as
+/// `#[derive(TS)]`, or an attribute that the language does not define, as `#[typeshare]`.
+/// What is behind `cfg_attr` counts as if the condition held.
+fn may_read_attributes(meta: &Meta) -> bool {
+    const OF_THE_LANGUAGE: [&str; 16] = [
+        "allow",
+        "automatically_derived",
+        "cfg",
+        "clippy",
+        "default",
+        "deny",
+        "deprecated",
+        "diagnostic",
+        "doc",
+        "expect",
+        "forbid",
+        "must_use",
+        "non_exhaustive",
+        "repr",
+        "rustfmt",
+        "warn",
+    ];
+    let path = meta.path();
+    if path.is_ident("derive") {
+        let derives = meta
+            .require_list()
+            .and_then(|list| list.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated));
+        return derives.map_or(true, |derives| {
+            derives.iter().any(|path| Trait::from_path(path).is_none())
+        });
+    }
+    if path.is_ident("cfg_attr") {
+        let parts = meta
+            .require_list()
+            .and_then(|list| list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated));
+        return parts.map_or(true, |parts| parts.iter().skip(1).any(may_read_attributes));
+    }
+    path.segments.first().is_none_or(|first| {
+        first.ident != "serde" && OF_THE_LANGUAGE.iter().all(|name| first.ident != name)
+    })
+}
+
+/// The attributes of an expression.
+fn attrs_of(expr: &syn::Expr) -> &[Attribute] {
+    macro_rules! attrs {
+        ($($kind:ident)*) => {
+            match expr {
+                $(syn::Expr::$kind(expr) => &expr.attrs,)*
+                _ => &[],
+            }
+        };
+    }
+    attrs!(
+        Array Assign Async Await Binary Block Break Call Cast Closure Const Continue Field
+        ForLoop Group If Index Infer Let Lit Loop Macro Match MethodCall Paren Path Range
+        RawAddr Reference Repeat Return Struct Try TryBlock Tuple Unary Unsafe While Yield
+    )
 }
 
 /// The names of the types in a type, as `Vec` and `Step` in `Vec<Step>`.
@@ -452,6 +532,10 @@ impl Collector<'_> {
     ) {
         let derive_attrs: Vec<DeriveAttr> =
             attrs.iter().filter_map(|a| self.derive_attr(a)).collect();
+        let mut traits = derive_attrs.iter().flat_map(|attr| &attr.traits);
+        if traits.any(|derived| derived.path.rsplit("::").next() == Some("Deref")) {
+            self.derefs.push(name.to_string());
+        }
         if derive_attrs.is_empty() {
             return;
         }
@@ -469,6 +553,8 @@ impl Collector<'_> {
                 });
             }
         }
+        let shares_serde = helpers.iter().any(|helper| helper.kind == Helper::Serde)
+            && attrs.iter().any(|attr| may_read_attributes(&attr.meta));
         self.types.push(TypeDecl {
             name: name.to_string(),
             public: matches!(vis, Visibility::Public(_)),
@@ -480,6 +566,7 @@ impl Collector<'_> {
                 .unwrap_or(Condition::Always),
             derive_attrs,
             helpers,
+            shares_serde,
         });
     }
 
@@ -563,6 +650,13 @@ impl Collector<'_> {
             None => {}
         }
         found
+    }
+
+    /// Visits what is inside something with these attributes.
+    fn under(&mut self, attrs: &[Attribute], visit: impl FnOnce(&mut Self)) {
+        self.conditions.push(Condition::of(attrs));
+        visit(self);
+        self.conditions.pop();
     }
 
     /// Notes the defaults of the type parameters of a type.
@@ -827,21 +921,55 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             Item::Union(i) => &i.attrs,
             _ => &[],
         };
-        self.conditions.push(Condition::of(attrs));
-        visit::visit_item(self, item);
-        self.conditions.pop();
+        self.under(attrs, |this| visit::visit_item(this, item));
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let of_deref = |path: &Path| path.segments.last().is_some_and(|s| s.ident == "Deref");
+        if item.trait_.as_ref().is_some_and(|(path, _)| of_deref(path))
+            && let syn::Type::Path(path) = &*item.self_ty
+            && let Some(name) = path.path.segments.last()
+        {
+            self.derefs.push(name.ident.to_string());
+        }
+        visit::visit_item_impl(self, item);
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        self.conditions.push(Condition::of(&item.attrs));
-        visit::visit_impl_item_fn(self, item);
-        self.conditions.pop();
+        self.under(&item.attrs, |this| visit::visit_impl_item_fn(this, item));
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        self.under(&item.attrs, |this| visit::visit_impl_item_const(this, item));
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-        self.conditions.push(Condition::of(&item.attrs));
-        visit::visit_trait_item_fn(self, item);
-        self.conditions.pop();
+        self.under(&item.attrs, |this| visit::visit_trait_item_fn(this, item));
+    }
+
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        self.under(&item.attrs, |this| {
+            visit::visit_trait_item_const(this, item)
+        });
+    }
+
+    // A type can be declared inside a function, under a condition on a statement or on a
+    // part of an expression: `#[cfg(windows)] { ... }`.
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        self.under(&local.attrs, |this| visit::visit_local(this, local));
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        self.under(attrs_of(expr), |this| visit::visit_expr(this, expr));
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.under(&arm.attrs, |this| visit::visit_arm(this, arm));
+    }
+
+    fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+        self.under(&field.attrs, |this| visit::visit_field_value(this, field));
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -913,6 +1041,81 @@ impl<'s> Offsets<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_condition_inside_a_function_counts() {
+        use Condition::{Always, Other};
+        let types = scan(
+            "fn f() {
+                #[cfg(windows)] { #[derive(Clone)] struct Block; }
+                #[cfg(windows)] let x = { #[derive(Clone)] struct Let; 1 };
+                #[cfg(windows)] if true { #[derive(Clone)] struct If; }
+                match 1 {
+                    #[cfg(windows)] 1 => { #[derive(Clone)] struct Arm; }
+                    _ => { #[derive(Clone)] struct OtherArm; }
+                }
+                S { #[cfg(windows)] a: { #[derive(Clone)] struct Field; 1 } };
+                { #[derive(Clone)] struct Plain; }
+            }
+            impl T { #[cfg(windows)] const A: u8 = { #[derive(Clone)] struct Const; 1 }; }",
+        )
+        .unwrap();
+        let conditions: Vec<(&str, Condition)> = types
+            .iter()
+            .map(|ty| (ty.name.as_str(), ty.condition))
+            .collect();
+        assert_eq!(
+            conditions,
+            [
+                ("Block", Other),
+                ("Let", Other),
+                ("If", Other),
+                ("Arm", Other),
+                ("OtherArm", Always),
+                ("Field", Other),
+                ("Plain", Always),
+                ("Const", Other),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_types_that_deref_are_named() {
+        let scanned = scan_file(
+            "impl Deref for A { } impl<T: X> std::ops::Deref for b::B<T> { }
+             #[derive(derive_more::Deref)] struct C(u8);
+             impl DerefMut for D { } impl E { }",
+        )
+        .unwrap();
+        assert_eq!(scanned.derefs, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn a_serde_attribute_is_shared_with_what_may_read_it() {
+        let shares = |attrs: &str| {
+            let source = format!("{attrs} #[serde(rename = \"b\")] struct A;");
+            scan(&source).unwrap()[0].shares_serde
+        };
+        for shared in [
+            "#[derive(Serialize, TS)]",
+            "#[derive(Serialize)] #[derive(schemars::JsonSchema)]",
+            "#[derive(Serialize)] #[cfg_attr(feature = \"ts\", derive(TS))]",
+            "#[typeshare] #[derive(Serialize)]",
+            "#[derive(Serialize)] #[cfg_attr(feature = \"ts\", typeshare::typeshare)]",
+        ] {
+            assert!(shares(shared), "{shared}");
+        }
+        for alone in [
+            "#[derive(Serialize, Debug, std::hash::Hash)]",
+            "/// Docs.\n#[derive(Serialize)] #[allow(dead_code)] #[repr(C)]",
+            "#[derive(Serialize)] #[cfg_attr(test, derive(Debug), allow(unused))]",
+            "#[derive(Serialize)] #[rustfmt::skip]",
+        ] {
+            assert!(!shares(alone), "{alone}");
+        }
+        let without = scan("#[derive(Serialize, TS)] struct A;").unwrap();
+        assert!(!without[0].shares_serde, "there is no attribute to lose");
+    }
     use crate::testutil;
 
     fn only(source: &str) -> TypeDecl {

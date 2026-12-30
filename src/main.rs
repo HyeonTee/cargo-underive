@@ -25,7 +25,9 @@ use crate::check::{Check, Outcome, Source};
 use crate::files::Files;
 use crate::select::Selection;
 use crate::solve::{Round, Step};
-use crate::workspace::{Build, BuildError, Candidate, DeriveId, Location, Tree, Workspace};
+use crate::workspace::{
+    Build, BuildError, Candidate, DeriveId, LeftAlone, Location, Tree, Workspace,
+};
 
 /// Find the derives that nothing uses, and remove them.
 ///
@@ -280,6 +282,23 @@ fn run(args: &Args) -> Result<bool, String> {
     }
     let mut candidates = workspace.candidates(&baseline.seen);
     candidates.retain(|c| selection.includes(c.tr));
+    let mut left_alone = workspace.left_alone(&baseline.seen);
+    left_alone.retain(|(c, _)| selection.includes(c.tr));
+    for why in [LeftAlone::Deref, LeftAlone::SerdeAttributes] {
+        let derives = left_alone.iter().filter(|(_, reason)| *reason == why);
+        let types: Vec<&str> = derives.map(|(c, _)| c.type_name.as_str()).collect();
+        if let Some(text) = report::left_alone(&types, &why) {
+            note(text);
+        }
+    }
+    for used in &workspace.used_outside {
+        let by = used.by.strip_prefix(&workspace.root).unwrap_or(&used.by);
+        note(format!(
+            "the public types of {} are left alone: {}, which is not in the workspace, uses it",
+            used.member,
+            by.display()
+        ));
+    }
     // A doc test can use a derive on a public type of a library, and `cargo check` does
     // not compile doc tests (ADR-0007).
     let mut doc_tests = None;

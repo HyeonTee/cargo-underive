@@ -799,12 +799,13 @@ mod tests {
         fixture_doc_tests: "doc-tests",
         fixture_warnings: "warnings",
         fixture_clippy: "clippy",
+        fixture_other_answers: "other-answers",
     }
 
     /// `imports` is left out: it only compiles with the lints capped, which takes the
     /// built binary (ADR-0005). `tests/cli.rs` searches it.
     #[test]
     fn every_other_fixture_has_a_test() {
-        assert_eq!(testutil::fixtures().len(), 19);
+        assert_eq!(testutil::fixtures().len(), 20);
     }
 }

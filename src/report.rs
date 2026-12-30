@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::platform::{self, Site};
-use crate::workspace::Candidate;
+use crate::workspace::{Candidate, LeftAlone};
 
 /// One line per derive attribute that has an unused derive, in the order given:
 ///
@@ -99,6 +99,35 @@ pub fn kept(kept: &[(&Candidate, &str)], base: &Path, clippy: bool) -> String {
         ));
     }
     out
+}
+
+/// The line about derives that a compile cannot judge (ADR-0014). `types` has the name of
+/// the type of each, in source order. Three names are shown at most.
+pub fn left_alone(types: &[&str], why: &LeftAlone) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in types {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    let derives = match types.len() {
+        0 => return None,
+        1 => "1 derive is left alone".to_owned(),
+        n => format!("{n} derives are left alone"),
+    };
+    let why = match why {
+        LeftAlone::Deref => {
+            "without it, a call could go to the type that the type derefs to and still compile"
+        }
+        LeftAlone::SerdeAttributes => {
+            "another macro on the type may read the `#[serde(...)]` attributes that go with it"
+        }
+    };
+    let mut shown = names[..names.len().min(3)].join(", ");
+    if names.len() > 3 {
+        shown.push_str(&format!(" and {} more", names.len() - 3));
+    }
+    Some(format!("{derives}, since {why}: {shown}"))
 }
 
 /// The closing line: how many of the candidates are unused.

@@ -1,0 +1,4 @@
+src/lib.rs Item Default
+src/lib.rs Shared Clone
+src/lib.rs Alone Serialize
+src/lib.rs Plain Serialize
