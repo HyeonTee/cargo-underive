@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.12.0 (2026-12-30)
 
 - Types that share a name are told apart when an error does not show which one it means: by how near they are to the error, and by a second look at the end when that does not decide. They were all counted as used, so unused derives on them were missed: 4 in `just`, which now has 48, and 4 in `ripgrep`, which has 162. This matters more with the 1.103 nightly, which names fewer places in its errors.
 
