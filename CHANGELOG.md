@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.11.0 (2026-12-30)
 
 - `--package <NAME>` (`-p`) checks the derives of that package and no others. The whole workspace is still compiled, so a derive that another package uses is not reported. The JSON has the packages that were checked in `packages`.
 - A run says how many derives it did not check because they are on a public type of a library, which other crates may use. The JSON has the number in `public_left_alone`.
