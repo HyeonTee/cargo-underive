@@ -2,7 +2,7 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
-## Unreleased
+## 0.10.0 (2026-12-30)
 
 - A derive with methods, such as `Clone`, `Ord` or `Hash`, on a type that implements `Deref` is left alone. Without it, a call went to the type behind the `Deref` and still compiled, so `--fix` could change what a program does: a list was sorted by one field where it was sorted by two.
 - `Serialize` and `Deserialize` are left alone on a type with `#[serde(...)]` attributes next to another derive or attribute macro. The attributes went with the last serde derive, and `ts-rs` or `schemars`, which read them too, then generated other names.
