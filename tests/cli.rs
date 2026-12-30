@@ -336,7 +336,7 @@ fn json_is_the_only_thing_on_standard_output() {
     let json = lines[0];
     assert!(
         json.starts_with(
-            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"left_out_for_platform":[],"public_left_alone":0,"rounds":"#
+            r#"{"candidates":9,"clippy":false,"configurations":["default features","all features"],"fixed":false,"imports_removed":0,"kept_for_warnings":[],"left_out_for_platform":[],"packages":["fixture-features"],"public_left_alone":0,"rounds":"#
         ),
         "{json}"
     );
@@ -1480,4 +1480,76 @@ fn the_derives_on_the_public_types_of_a_library_are_counted() {
     std::fs::write(copy.path().join("Cargo.toml"), closed).unwrap();
     let run = copy.underive(&["--allow-dirty"]);
     assert!(!run.stderr.contains("left alone"), "{}", run.stderr);
+}
+
+#[test]
+fn a_package_narrows_what_is_checked_and_not_what_is_compiled() {
+    let copy = Copy::of("workspace", "package");
+    let app = copy.read("app/src/main.rs");
+    let core = copy.read("core/src/lib.rs");
+
+    // `Hash`, `PartialEq` and `Eq` of `Key` are used in `app` only.
+    let run = copy.underive(&["--allow-dirty", "-p", "fixture-ws-shared", "--json"]);
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with(
+            "checking only the derives of fixture-ws-shared; the whole workspace is compiled\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    // `Price` is in `core`, so its derives are not counted.
+    assert!(!run.stderr.contains("left alone"), "{}", run.stderr);
+    for part in [
+        r#""candidates":5,"#,
+        r#""packages":["fixture-ws-shared"],"public_left_alone":0,"#,
+        r#""unused":[{"file":"shared/src/lib.rs","line":5,"trait":"Debug","type":"Key"},{"file":"shared/src/lib.rs","line":5,"trait":"Clone","type":"Key"}]"#,
+    ] {
+        assert!(run.stdout.contains(part), "{part}\n{}", run.stdout);
+    }
+
+    let two = ["-p", "fixture-ws-shared", "--package", "fixture-ws-core"];
+    let run = copy.underive(&[&["--allow-dirty", "--fix"], &two[..]].concat());
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("the derives of fixture-ws-core, fixture-ws-shared;"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        copy.read("shared/src/lib.rs")
+            .contains("#[derive(Hash, PartialEq, Eq)]")
+    );
+    assert_ne!(copy.read("core/src/lib.rs"), core);
+    assert_eq!(copy.read("app/src/main.rs"), app);
+
+    let run = copy.underive(&["--allow-dirty", "-p", "shared"]);
+    assert_eq!(run.code, 2);
+    assert_eq!(
+        run.stderr,
+        "error: `shared` is not a package of this workspace; those are fixture-ws-app, \
+         fixture-ws-core, fixture-ws-shared\n"
+    );
+}
+
+#[test]
+fn a_derive_that_only_an_unchecked_package_needs_for_its_own_is_kept() {
+    let copy = Copy::of("workspace", "package-needs");
+    // `Debug` of `Key` is now needed by the `Debug` of a type in `app` that nothing uses.
+    let app = copy.read("app/src/main.rs");
+    let holder = "#[derive(Debug)]\nstruct Holder(Key);\n\nfn main() {";
+    std::fs::write(
+        copy.path().join("app/src/main.rs"),
+        app.replace("fn main() {", holder),
+    )
+    .unwrap();
+    let all = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert!(
+        all.stdout.contains("Key     Debug, Clone\n"),
+        "{}",
+        all.stdout
+    );
+    let one = copy.underive(&["--allow-dirty", "--quiet", "-p", "fixture-ws-shared"]);
+    assert!(one.stdout.contains("Key  Clone\n"), "{}", one.stdout);
 }

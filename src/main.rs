@@ -51,6 +51,11 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
 
+    /// Check the derives of this package and no others. The whole workspace is still
+    /// compiled, since the other packages may use them. May be given more than once.
+    #[arg(long, short, value_name = "NAME")]
+    package: Vec<String>,
+
     /// Also compile with these features, as one more check configuration. A derive is
     /// unused only if the workspace compiles without it in every configuration. The
     /// default features are always compiled, and so are all features together when the
@@ -196,6 +201,14 @@ fn run(args: &Args) -> Result<bool, String> {
             _ => note(asked.to_owned()),
         }
     }
+    let packages = workspace.checked_packages(&args.package)?;
+    if !args.package.is_empty() {
+        let names: Vec<&str> = packages.iter().copied().collect();
+        note(format!(
+            "checking only the derives of {}; the whole workspace is compiled",
+            names.join(", ")
+        ));
+    }
     if !args.allow_dirty {
         require_clean_tree(&workspace.root, &outside)?;
     }
@@ -281,9 +294,11 @@ fn run(args: &Args) -> Result<bool, String> {
         ));
     }
     let mut candidates = workspace.candidates(&baseline.seen);
-    candidates.retain(|c| selection.includes(c.tr));
+    let is_checked =
+        |c: &Candidate| selection.includes(c.tr) && packages.contains(workspace.package_of(c));
+    candidates.retain(is_checked);
     let mut left_alone = workspace.left_alone(&baseline.seen);
-    left_alone.retain(|(c, _)| selection.includes(c.tr));
+    left_alone.retain(|(c, _)| is_checked(c));
     let public = left_alone.iter();
     let public = public.filter(|(_, why)| *why == LeftAlone::Public).count();
     for why in [
@@ -297,7 +312,8 @@ fn run(args: &Args) -> Result<bool, String> {
             note(text);
         }
     }
-    for used in &workspace.used_outside {
+    let used_outside = workspace.used_outside.iter();
+    for used in used_outside.filter(|used| packages.contains(used.member.as_str())) {
         let by = used.by.strip_prefix(&workspace.root).unwrap_or(&used.by);
         note(format!(
             "the public types of {} are left alone: {}, which is not in the workspace, uses it",
@@ -329,6 +345,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let empty = report::Result {
         workspace_root: &workspace.root,
         configurations: &configurations,
+        packages: packages.iter().copied().collect(),
         traits: selection.names(),
         clippy,
         candidates: candidates.len(),
@@ -358,7 +375,7 @@ fn run(args: &Args) -> Result<bool, String> {
         plural(with_candidates.len())
     ));
 
-    let kept = workspace.kept_by_comment();
+    let kept = workspace.kept_by_comment(&packages);
     if kept > 0 {
         let derives = if kept == 1 {
             "derive has"

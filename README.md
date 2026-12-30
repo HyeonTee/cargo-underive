@@ -57,6 +57,7 @@ cargo underive                  report the unused derives
 cargo underive --fix            remove them from the source files
 cargo underive --allow-dirty    run with uncommitted changes, or outside git
 cargo underive --manifest-path <PATH>
+cargo underive --package <NAME>         check the derives of this package and no others
 cargo underive --features <LIST>        also compile with these features
 cargo underive --no-default-features    also compile without the default features
 cargo underive --target <TRIPLE>        also compile for this platform
@@ -102,6 +103,14 @@ struct Probe;
 ```
 
 The comment is on the line above the attribute or at the end of it. With names it keeps those derives, without names every derive of the attribute. A keep comment that does nothing, such as one that names a trait the attribute does not derive, is reported as a warning.
+
+In a large workspace, look at one package at a time with `--package` (`-p`), which can be given more than once:
+
+```text
+cargo underive -p my-parser
+```
+
+The whole workspace is still compiled, since a derive of `my-parser` may be used in another package. The result can differ a little from that of a full run. A derive that only an unused derive of another package needs is kept, which a full run would report. A full run in turn can miss a derive on a type whose name is also used in another package.
 
 With the traits a workspace keeps as a rule left out and the exceptions marked, `cargo underive` exits with 0 until a derive goes out of use, which makes it a check for CI.
 
@@ -194,6 +203,7 @@ The compiler answers whether the code compiles, and not whether it does the same
 {
   "workspace_root": "/path/to/workspace",
   "configurations": ["default features", "all features"],
+  "packages": ["my-app", "my-parser"],
   "traits": ["Clone", "PartialEq", "PartialOrd", "Ord", "Hash", "Default", "Serialize", "Deserialize"],
   "clippy": false,
   "candidates": 214,
@@ -213,7 +223,7 @@ The compiler answers whether the code compiles, and not whether it does the same
 }
 ```
 
-`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `traits` has the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them. `left_out_for_platform` has the places that are compiled for no platform that was checked, which the warning above is about. `public_left_alone` is how many derives were not checked because they are on a public type of a library that other crates may use.
+`file` is relative to `workspace_root` and uses `/` on every platform. `line` is the line of the `#[derive(...)]` attribute. `packages` and `traits` have the packages and the traits that were checked, and `clippy` says whether the workspace was compiled with clippy. `kept_for_warnings` has the derives that stay because the compiler warns without them. `left_out_for_platform` has the places that are compiled for no platform that was checked, which the warning above is about. `public_left_alone` is how many derives were not checked because they are on a public type of a library that other crates may use.
 
 The design decisions are in [`docs/adr/`](docs/adr/README.md) and the vocabulary is in [`CONTEXT.md`](CONTEXT.md). How to work on it is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

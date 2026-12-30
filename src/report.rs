@@ -152,6 +152,8 @@ pub struct Result<'a> {
     pub workspace_root: &'a Path,
     /// The names of the check configurations that were compiled.
     pub configurations: &'a [String],
+    /// The names of the packages whose derives were checked (ADR-0015).
+    pub packages: Vec<&'a str>,
     /// The names of the traits whose derives were checked (ADR-0009).
     pub traits: Vec<&'static str>,
     /// The workspace was compiled with clippy (ADR-0010).
@@ -225,6 +227,7 @@ pub fn json(result: &Result) -> String {
     serde_json::json!({
         "workspace_root": result.workspace_root.to_string_lossy(),
         "configurations": result.configurations,
+        "packages": result.packages,
         "traits": result.traits,
         "clippy": result.clippy,
         "candidates": result.candidates,
@@ -319,6 +322,7 @@ crates/a/src/lib.rs:8  주문      Clone
         let result = Result {
             workspace_root: Path::new("/w"),
             configurations: &configurations,
+            packages: vec!["model"],
             traits: vec!["Hash", "PartialOrd"],
             clippy: false,
             candidates: 7,
@@ -336,6 +340,7 @@ crates/a/src/lib.rs:8  주문      Clone
             serde_json::json!({
                 "workspace_root": "/w",
                 "configurations": ["default features", "all features"],
+                "packages": ["model"],
                 "traits": ["Hash", "PartialOrd"],
                 "clippy": false,
                 "candidates": 7,

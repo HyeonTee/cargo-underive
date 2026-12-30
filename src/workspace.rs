@@ -65,6 +65,8 @@ pub struct SourceFile {
     pub closed: bool,
     /// The `Cargo.toml` of the package the file belongs to, with links resolved.
     pub manifest: PathBuf,
+    /// The name of that package.
+    pub package: String,
 }
 
 pub struct Workspace {
@@ -72,6 +74,8 @@ pub struct Workspace {
     pub root: PathBuf,
     /// A member declares features, so there is more than one way to compile the workspace.
     pub has_features: bool,
+    /// The names of the members.
+    pub packages: BTreeSet<String>,
     pub files: Vec<SourceFile>,
     /// The `.rs` files that could not be read or parsed, each with the reason. Their
     /// derives are not looked at.
@@ -355,7 +359,7 @@ impl Workspace {
         let mut outside = location.used_outside()?;
         let mut used_outside = Vec::new();
         let Location { root, metadata, .. } = location;
-        let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
+        let mut found: BTreeMap<PathBuf, (bool, &Package)> = BTreeMap::new();
         for package in &metadata.packages {
             let manifest = resolve(&package.manifest_path)?;
             let mut closed = package.closed();
@@ -367,7 +371,7 @@ impl Workspace {
             let mut paths = Vec::new();
             rust_files(&resolve(package_dir)?, true, &mut paths)?;
             for path in paths {
-                found.entry(path).or_insert((closed, manifest.clone()));
+                found.entry(path).or_insert((closed, package));
             }
         }
 
@@ -410,7 +414,7 @@ impl Workspace {
         let mut platform_code = Vec::new();
         let mut defaults: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut derefs = BTreeSet::new();
-        for (path, (closed, manifest)) in found {
+        for (path, (closed, package)) in found {
             let source = match std::fs::read_to_string(&path) {
                 Ok(source) => source,
                 Err(e) => {
@@ -447,13 +451,15 @@ impl Workspace {
                     source,
                     types: scanned.types,
                     closed,
-                    manifest,
+                    manifest: resolve(&package.manifest_path)?,
+                    package: package.name.clone(),
                 });
             }
         }
         Ok(Workspace {
             root,
             has_features: metadata.packages.iter().any(|p| !p.features.is_empty()),
+            packages: metadata.packages.iter().map(|p| p.name.clone()).collect(),
             files,
             skipped,
             settings,
@@ -465,10 +471,36 @@ impl Workspace {
         })
     }
 
-    /// How many handled derives a keep comment asks to stay.
-    pub fn kept_by_comment(&self) -> usize {
-        let types = self.files.iter().flat_map(|file| &file.types);
-        types
+    /// The packages whose derives a run checks: the ones in `asked`, or every member when
+    /// none is asked for (ADR-0015).
+    pub fn checked_packages(&self, asked: &[String]) -> Result<BTreeSet<&str>, String> {
+        let members = || self.packages.iter().map(String::as_str);
+        if asked.is_empty() {
+            return Ok(members().collect());
+        }
+        let find = |name: &String| {
+            members().find(|member| member == name).ok_or_else(|| {
+                let members: Vec<&str> = members().collect();
+                format!(
+                    "`{name}` is not a package of this workspace; those are {}",
+                    members.join(", ")
+                )
+            })
+        };
+        asked.iter().map(find).collect()
+    }
+
+    /// The name of the package that the derive is in.
+    pub fn package_of(&self, candidate: &Candidate) -> &str {
+        &self.files[candidate.id.file].package
+    }
+
+    /// How many handled derives of these packages a keep comment asks to stay.
+    pub fn kept_by_comment(&self, packages: &BTreeSet<&str>) -> usize {
+        let files = self.files.iter();
+        let files = files.filter(|file| packages.contains(file.package.as_str()));
+        files
+            .flat_map(|file| &file.types)
             .flat_map(|decl| &decl.derive_attrs)
             .flat_map(|attr| &attr.traits)
             .filter(|derived| derived.kept && derived.handled.is_some())
@@ -481,7 +513,7 @@ impl Workspace {
     /// stay, the compiles of the unchanged workspace are known to have seen it, nothing
     /// outside the workspace can use it, and a compile without it can tell whether it is
     /// used ([`LeftAlone`]). The traits that a run leaves out are taken from these
-    /// afterwards (ADR-0009).
+    /// afterwards (ADR-0009), and so are the packages that it does (ADR-0015).
     pub fn candidates(&self, seen: &Seen) -> Vec<Candidate> {
         let examined = self.examine(seen).into_iter();
         examined
