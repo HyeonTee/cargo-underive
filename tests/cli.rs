@@ -1224,3 +1224,177 @@ fn a_termination_signal_stops_cargo_and_puts_the_files_back() {
     assert_eq!(status.unwrap().code(), Some(130));
     assert_eq!((copy.read("src/a.rs"), copy.read("src/b.rs")), before);
 }
+
+/// A cargo that runs `at` (a line of shell) before the compile with this number, counted
+/// from 1, and then goes on as cargo. `$PPID` is cargo-underive.
+#[cfg(unix)]
+fn scripted_cargo(copy: &Copy, number: usize, at: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let script = copy.path().join("scripted-cargo");
+    let count = copy.path().join("compiles");
+    let _ = std::fs::remove_file(&count);
+    let text = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = check ]; then\n\
+         echo x >> '{count}'\n\
+         if [ $(wc -l < '{count}') -eq {number} ]; then\n\
+         {at}\n\
+         fi\n\
+         fi\n\
+         exec '{cargo}' \"$@\"\n",
+        count = count.display()
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn underive_with(copy: &Copy, cargo: &Path, args: &[&str]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-underive"))
+        .current_dir(copy.path())
+        .args(args)
+        .env("CARGO", cargo)
+        .output()
+        .unwrap();
+    Run::from(output)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_run_after_a_killed_one_puts_the_files_back() {
+    let copy = Copy::of("basic", "sigkill");
+    let source = format!("{}\n// not committed\n", copy.read("src/lib.rs"));
+    std::fs::write(copy.path().join("src/lib.rs"), &source).unwrap();
+    // The second compile is the first one of edited source.
+    let cargo = scripted_cargo(&copy, 2, "kill -KILL $PPID; exit 1");
+    let killed = underive_with(&copy, &cargo, &["--allow-dirty"]);
+    assert_eq!(killed.code, -1, "{}", killed.stderr);
+    assert_ne!(copy.read("src/lib.rs"), source);
+
+    // It is said also with `--quiet`, and the run then finds what it always finds.
+    let next = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(copy.read("src/lib.rs"), source);
+    assert!(
+        next.stderr.contains("an earlier run was killed") && next.stderr.contains("src/lib.rs"),
+        "{}",
+        next.stderr
+    );
+    assert!(
+        next.stdout.ends_with("7 of 19 derives can be removed\n"),
+        "{}",
+        next.stdout
+    );
+    let last = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(last.stderr, "");
+
+    // A file that was changed after the kill is left, and the run stops and says so.
+    let cargo = scripted_cargo(&copy, 2, "kill -KILL $PPID; exit 1");
+    underive_with(&copy, &cargo, &["--allow-dirty"]);
+    let mine = format!("{}// after the kill\n", copy.read("src/lib.rs"));
+    std::fs::write(copy.path().join("src/lib.rs"), &mine).unwrap();
+    let stopped = copy.underive(&["--allow-dirty"]);
+    assert_eq!(stopped.code, 2, "{}", stopped.stderr);
+    assert_eq!(copy.read("src/lib.rs"), mine);
+    let saved = stopped.stderr.trim_end().rsplit(" is in ").next().unwrap();
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), source);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_saved_during_the_run_is_not_written_over() {
+    // During the first compile of edited source, and during the last compile of all.
+    for (label, number) in [("saved-first", 2), ("saved-last", 3)] {
+        let copy = Copy::of("basic", label);
+        let before = copy.read("src/lib.rs");
+        let cargo = scripted_cargo(&copy, number, "echo '// my work' >> src/lib.rs");
+        let run = underive_with(&copy, &cargo, &["--allow-dirty"]);
+        assert_eq!(run.code, 2, "{}", run.stderr);
+        assert_eq!(run.stdout, "");
+        assert!(copy.read("src/lib.rs").ends_with("// my work\n"), "{label}");
+        assert!(
+            run.stderr.contains("was changed by something else"),
+            "{}",
+            run.stderr
+        );
+        let saved = run.stderr.trim_end().rsplit(" is in ").next().unwrap();
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_during_the_import_cleanup_leaves_the_imports() {
+    let copy = Copy::of("basic", "imports-interrupted");
+    let source = "\
+#![allow(dead_code)]
+use std::fmt::Debug;
+
+#[derive(Debug)]
+pub struct Plain(u8);
+";
+    std::fs::write(copy.path().join("src/lib.rs"), source).unwrap();
+    // The compiles: as it is, without the derive, for the warnings, without the import.
+    let cargo = scripted_cargo(
+        &copy,
+        4,
+        "cp src/lib.rs cut.rs; kill -INT $PPID; exec sleep 60",
+    );
+    let run = underive_with(&copy, &cargo, &["--allow-dirty", "--fix"]);
+    assert_eq!(run.code, 130, "{}", run.stderr);
+    assert!(!copy.read("cut.rs").contains("use std::fmt::Debug;"));
+    assert!(
+        run.stderr
+            .contains("the derives are removed, but not the unused imports: interrupted"),
+        "{}",
+        run.stderr
+    );
+    let fixed = source.replace("#[derive(Debug)]\n", "");
+    assert_eq!(copy.read("src/lib.rs"), fixed);
+    // That is where the run ended, and not something to undo.
+    let next = copy.underive(&["--allow-dirty", "--quiet"]);
+    assert_eq!(next.stderr, "");
+    assert_eq!(copy.read("src/lib.rs"), fixed);
+}
+
+#[test]
+fn a_member_outside_the_root_must_be_clean_too() {
+    let copy = Copy::of("basic", "outside");
+    let member = copy.path().join("member");
+    let root = copy.path().join("root");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(member.join("src")).unwrap();
+    let manifest = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}")
+    };
+    let workspace = "[workspace]\nmembers = [\"../member\"]\n";
+    std::fs::write(root.join("Cargo.toml"), manifest("root", workspace)).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let in_root = manifest("member", "workspace = \"../root\"\n");
+    std::fs::write(member.join("Cargo.toml"), in_root).unwrap();
+    let source = "#[derive(Clone)]\nstruct A;\nfn main() {\n    let _ = A;\n}\n";
+    std::fs::write(member.join("src/main.rs"), source).unwrap();
+    std::fs::write(copy.path().join(".gitignore"), "target\nCargo.lock\n").unwrap();
+    copy.git(&["init", "--quiet"]);
+    copy.git(&["add", "."]);
+    copy.git(&["commit", "--quiet", "-m", "fixture"]);
+
+    let underive = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-underive"))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        Run::from(output)
+    };
+    let clean = underive();
+    assert_eq!(clean.code, 1, "{}", clean.stderr);
+    std::fs::write(member.join("src/main.rs"), format!("{source}// edited\n")).unwrap();
+    let dirty = underive();
+    assert_eq!(dirty.code, 2, "{}", dirty.stderr);
+    assert!(
+        dirty.stderr.contains("1 uncommitted changes in "),
+        "{}",
+        dirty.stderr
+    );
+}

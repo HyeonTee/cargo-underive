@@ -2,6 +2,15 @@
 
 Notable changes to cargo-underive. It follows [Semantic Versioning](https://semver.org/); before 1.0, a minor version may change the command line and what is reported.
 
+## Unreleased
+
+- When a run is killed in a way it cannot catch (SIGKILL, out of memory, power loss), the next run puts the source files back. The original content was only in memory, so the files stayed without their derives, and with `--allow-dirty` that was mixed with uncommitted work. The originals are now also in the target directory while a run edits files.
+- A source file that is saved by somebody else while a run is going on is no longer written over. The run stops, puts the other files back, leaves that one as it is, and says where its content from before the run is.
+- Ctrl-C while `--fix` removes unused imports puts those imports back. They could stay removed from a workspace that needs them, and the message said that they had not been removed.
+- Uncommitted changes are also noticed in a member that is outside the workspace root, and such a run is refused without `--allow-dirty`.
+- A file that could not be written to the end, as on a full disk, is no longer passed over when the files are put back.
+- A second run on a workspace is refused while another one edits its files.
+
 ## 0.9.1 (2026-12-29)
 
 - A field that is never read no longer keeps `Default` and `Deserialize`, which read nothing, and a variant that is never constructed no longer keeps `PartialEq`, `PartialOrd`, `Hash` and `Serialize`, which build nothing. They were listed as kept for a warning they have nothing to do with, and are now reported when nothing else uses them.

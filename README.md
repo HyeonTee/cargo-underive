@@ -113,6 +113,8 @@ It removes every candidate derive, runs `cargo check --workspace --all-targets`,
 
 The source files are edited in place while it runs. Without `--fix` they are put back at the end, also after an error, Ctrl-C, or a signal that asks the process to end (SIGTERM, SIGHUP). Because of that it asks for a clean git working tree, like `cargo fix` does. An editor or a file watcher that is open on the workspace sees the files change and change back.
 
+While it runs, the original files are also in the target directory. If the process is killed and cannot put them back, the next `cargo underive` does, unless `cargo clean` came first. A file that you save during a run is not written over: the run stops, leaves the file as you saved it, and says where its content from before the run is. Derives can be missing from what you saved, if your editor had loaded the file again.
+
 ## What it looks at
 
 - The standard derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) and serde's `Serialize` and `Deserialize`. Other derives are never touched.

@@ -82,6 +82,12 @@ pub fn check(name: &str) -> crate::check::Check {
     }
 }
 
+/// The files of a copy, as a run that has just started has them.
+pub fn files(copy: &Path) -> crate::files::Files {
+    let dir = crate::files::journal_dir(&copy.join("target"), copy);
+    crate::files::Files::open(&dir).unwrap().0
+}
+
 /// A copy of one fixture that a test may edit, at `target/work/<label>`.
 ///
 /// Each test passes its own label. cargo gives a workspace the same build files wherever

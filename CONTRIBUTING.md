@@ -11,6 +11,7 @@ How the project is developed, tested and released. The reasons behind the design
 | `src/check.rs` | Runs `cargo check` and reads its JSON output; compiles the doc tests (ADR-0007) |
 | `src/attribute.rs` | Reads a compiler error as "this type needs this trait" |
 | `src/workspace.rs` | The workspace's files, the candidates, and the files on disk during a search |
+| `src/files.rs` | Every write to a source file: the journal, the lock, and putting files back (ADR-0013) |
 | `src/configure.rs` | Chooses the check configurations and compiles the unchanged workspace |
 | `src/solve.rs` | The search |
 | `src/imports.rs` | Removes the imports that `--fix` leaves unused |

@@ -4,6 +4,7 @@ mod attribute;
 mod check;
 mod configure;
 mod edit;
+mod files;
 mod imports;
 mod platform;
 mod report;
@@ -21,9 +22,10 @@ use std::process::{Command, ExitCode, Stdio};
 use clap::Parser;
 
 use crate::check::{Check, Outcome, Source};
+use crate::files::Files;
 use crate::select::Selection;
 use crate::solve::{Round, Step};
-use crate::workspace::{Build, BuildError, Candidate, DeriveId, Tree, Workspace};
+use crate::workspace::{Build, BuildError, Candidate, DeriveId, Location, Tree, Workspace};
 
 /// Find the derives that nothing uses, and remove them.
 ///
@@ -153,7 +155,21 @@ fn run(args: &Args) -> Result<bool, String> {
             .to_path_buf(),
         None => here.clone(),
     };
-    let workspace = Workspace::load(&start).map_err(|e| e.to_string())?;
+    let location = Location::find(&start).map_err(|e| e.to_string())?;
+    // First of all, since the source files are read next (ADR-0013).
+    let (mut files, left_behind) = Files::open(&location.journal_dir).map_err(|e| e.to_string())?;
+    if !left_behind.put_back.is_empty() {
+        eprintln!("warning: an earlier run was killed and had left source files edited; put back:");
+        for path in &left_behind.put_back {
+            let path = path.strip_prefix(&location.root).unwrap_or(path);
+            eprintln!("    {}", path.display());
+        }
+    }
+    if let Some(problem) = left_behind.problem() {
+        return Err(format!("an earlier run was killed: {problem}"));
+    }
+    let outside = location.outside.clone();
+    let workspace = Workspace::read(location).map_err(|e| e.to_string())?;
     for (path, why) in &workspace.skipped {
         eprintln!("warning: skipped {}: {why}", path.display());
     }
@@ -179,7 +195,7 @@ fn run(args: &Args) -> Result<bool, String> {
         }
     }
     if !args.allow_dirty {
-        require_clean_tree(&workspace.root)?;
+        require_clean_tree(&workspace.root, &outside)?;
     }
     // After this, Ctrl-C and the signals that ask the process to end (SIGTERM, SIGHUP) no
     // longer end it on the spot: the search stops, and the files are put back first.
@@ -306,14 +322,14 @@ fn run(args: &Args) -> Result<bool, String> {
         }
         return Ok(false);
     }
-    let files: BTreeSet<&PathBuf> = candidates.iter().map(|c| &c.file).collect();
+    let with_candidates: BTreeSet<&PathBuf> = candidates.iter().map(|c| &c.file).collect();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     note(format!(
         "{} candidate derive{} in {} file{}",
         candidates.len(),
         plural(candidates.len()),
-        files.len(),
-        plural(files.len())
+        with_candidates.len(),
+        plural(with_candidates.len())
     ));
 
     let kept = workspace.kept_by_comment();
@@ -334,7 +350,7 @@ fn run(args: &Args) -> Result<bool, String> {
         workspace.root.clone()
     };
     let base_prefix = format!("{}{}", base.display(), std::path::MAIN_SEPARATOR);
-    let mut tree = Tree::new(&workspace, baseline.checks.clone());
+    let mut tree = Tree::new(&workspace, baseline.checks.clone(), &mut files);
     if let Some(doc_tests) = doc_tests {
         tree = tree.with_doc_tests(doc_tests, &candidates);
     }
@@ -359,13 +375,9 @@ fn run(args: &Args) -> Result<bool, String> {
         Ok(found) => found,
         Err(e) => {
             // The files go back before the error is shown.
-            let restored = tree.restore();
-            drop(tree);
-            return Err(match restored {
-                Ok(()) => format!("{e}; the source files are as they were"),
-                Err(restore) => {
-                    format!("{e}; and the source files could not be put back: {restore}")
-                }
+            return Err(match tree.restore().problem() {
+                None => format!("{e}; the edits of the search are undone"),
+                Some(problem) => format!("{e}; {problem}"),
             });
         }
     };
@@ -380,18 +392,22 @@ fn run(args: &Args) -> Result<bool, String> {
         .collect();
     let mut imports_removed = 0;
     if args.fix {
-        tree.keep(&found.unused).map_err(|e| e.to_string())?;
+        if let Err(e) = tree.write(&found.unused) {
+            let problem = tree.restore().problem();
+            let problem = problem.unwrap_or("the edits of the search are undone".to_owned());
+            return Err(format!("{e}; {problem}"));
+        }
         if !unused.is_empty() {
             note("removing the imports that are left unused".to_owned());
             let edited: BTreeSet<usize> = found.unused.iter().map(|id| id.file).collect();
             let known = &baseline.known_imports;
-            imports_removed = imports::clean(&baseline.checks, &workspace, &edited, known)
+            let cleaned = imports::clean(&baseline.checks, &workspace, &edited, known, &mut files);
+            files.finish().map_err(|e| e.to_string())?;
+            imports_removed = cleaned
                 .map_err(|e| format!("the derives are removed, but not the unused imports: {e}"))?;
         }
-    } else {
-        tree.restore()
-            .map_err(|e| format!("the source files could not be put back: {e}"))?;
-        drop(tree);
+    } else if let Some(problem) = tree.restore().problem() {
+        return Err(problem);
     }
 
     if args.json {
@@ -465,30 +481,41 @@ fn compile_with_capped_lints() -> ExitCode {
 
 /// The rule of `cargo fix` (ADR-0004): with a clean tree, `git checkout` undoes anything
 /// that goes wrong.
-fn require_clean_tree(root: &Path) -> Result<(), String> {
-    let status = Command::new("git")
-        .current_dir(root)
-        .args(["status", "--porcelain", "--", "."])
-        .stdin(Stdio::null())
-        .output();
-    match status {
-        Ok(output) if output.status.success() => {
-            let changed = String::from_utf8_lossy(&output.stdout).lines().count();
-            if changed == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "the working tree has {changed} uncommitted changes, and the search edits \
-                     source files while it runs; commit or stash them, or pass --allow-dirty"
-                ))
+///
+/// `outside` has the members that are not under the root. They can be in another
+/// repository, so git is asked about each.
+fn require_clean_tree(root: &Path, outside: &[PathBuf]) -> Result<(), String> {
+    for dir in std::iter::once(root).chain(outside.iter().map(PathBuf::as_path)) {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(["status", "--porcelain", "--", "."])
+            .stdin(Stdio::null())
+            .output();
+        let changed = match status {
+            Ok(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).lines().count()
             }
+            _ => {
+                return Err(format!(
+                    "{} is not in a git repository, so edits could not be undone with git; \
+                     pass --allow-dirty to run anyway",
+                    dir.display()
+                ));
+            }
+        };
+        if changed > 0 {
+            let place = if dir == root {
+                String::new()
+            } else {
+                format!(" in {}", dir.display())
+            };
+            return Err(format!(
+                "the working tree has {changed} uncommitted changes{place}, and the search edits \
+                 source files while it runs; commit or stash them, or pass --allow-dirty"
+            ));
         }
-        _ => Err(format!(
-            "{} is not in a git repository, so edits could not be undone with git; \
-             pass --allow-dirty to run anyway",
-            root.display()
-        )),
     }
+    Ok(())
 }
 
 /// Stops the search at the next compile once the process was asked to stop.

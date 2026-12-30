@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
-use crate::check::{Check, Diagnostic};
+use crate::check::{self, Check, Diagnostic};
+use crate::files::Files;
 use crate::workspace::{self, BuildError, Workspace};
 
 /// What tells one unused-import warning from another across edits: the file and the
@@ -131,15 +132,46 @@ pub fn apply(text: &str, cuts: &BTreeSet<(usize, usize)>) -> String {
 /// compiles. An import is removed when every check configuration that compiles its file
 /// warns about it. It can still be unused in one target and used in another, such as a
 /// library's own tests, so a file whose cleanup breaks a compile gets its imports back.
+///
+/// On an error, Ctrl-C included, every file gets its imports back: a cleanup that no
+/// compile has confirmed is not left behind.
 pub fn clean(
     checks: &[Check],
     workspace: &Workspace,
     edited: &BTreeSet<usize>,
     known: &BTreeSet<Key>,
+    files: &mut Files,
+) -> Result<usize, String> {
+    let before: BTreeMap<PathBuf, String> = edited
+        .iter()
+        .map(|&i| &workspace.files[i].path)
+        .filter_map(|path| Some((path.clone(), files.current(path)?.to_owned())))
+        .collect();
+    try_clean(checks, workspace, edited, known, files).map_err(|e| {
+        match files.put_back(&before).problem() {
+            Some(problem) => format!("{e}; {problem}"),
+            None => e.to_string(),
+        }
+    })
+}
+
+fn try_clean(
+    checks: &[Check],
+    workspace: &Workspace,
+    edited: &BTreeSet<usize>,
+    known: &BTreeSet<Key>,
+    files: &mut Files,
 ) -> Result<usize, BuildError> {
+    // cargo is stopped by an interrupt as well, so what it returned is not an answer.
+    let not_interrupted = || match check::interrupted() {
+        true => Err(BuildError::Interrupted),
+        false => Ok(()),
+    };
     let mut outcomes = Vec::new();
     for check in checks {
-        let outcome = check.run().map_err(BuildError::Check)?;
+        let outcome = check.run();
+        not_interrupted()?;
+        let outcome = outcome.map_err(BuildError::Check)?;
         if !outcome.success {
             return Ok(0);
         }
@@ -166,13 +198,9 @@ pub fn clean(
         .iter()
         .map(|&i| (&workspace.files[i].path, i))
         .collect();
-    let write = |path: &PathBuf, text: &str| {
-        std::fs::write(path, text).map_err(|e| BuildError::Io(path.clone(), e))
-    };
 
-    // The text of each file as `--fix` left it, and what is on disk now.
+    // The text of each file as `--fix` left it.
     let mut original: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut on_disk: BTreeMap<PathBuf, String> = BTreeMap::new();
     // The warnings whose imports stay after all.
     let mut given_up: BTreeSet<Key> = BTreeSet::new();
     loop {
@@ -182,26 +210,23 @@ pub fn clean(
             .cloned()
             .collect();
         let (cuts, answered) = cuts(&wanted, known, &paths);
-        for (path, ranges) in &cuts {
-            if !original.contains_key(path) {
-                let text =
-                    std::fs::read_to_string(path).map_err(|e| BuildError::Io(path.clone(), e))?;
-                on_disk.insert(path.clone(), text.clone());
-                original.insert(path.clone(), text);
-            }
-            let after = apply(&original[path], ranges);
-            if on_disk[path] != after {
-                write(path, &after)?;
-                on_disk.insert(path.clone(), after);
+        for path in cuts.keys() {
+            if !original.contains_key(path)
+                && let Some(text) = files.current(path)
+            {
+                original.insert(path.clone(), text.to_owned());
             }
         }
         // A file that has no cuts left goes back to how it was.
-        for (path, text) in &original {
-            if !cuts.contains_key(path) && on_disk[path] != *text {
-                write(path, text)?;
-                on_disk.insert(path.clone(), text.clone());
-            }
-        }
+        let wanted_texts: BTreeMap<PathBuf, String> = original
+            .iter()
+            .map(|(path, text)| match cuts.get(path) {
+                Some(ranges) => (path.clone(), apply(text, ranges)),
+                None => (path.clone(), text.clone()),
+            })
+            .filter(|(path, text)| files.current(path) != Some(text))
+            .collect();
+        files.write(&wanted_texts)?;
         let changed: Vec<(&PathBuf, &PathBuf)> = original
             .keys()
             .map(|path| (path, &workspace.files[index_of[path]].manifest))
@@ -209,12 +234,11 @@ pub fn clean(
         if changed.is_empty() {
             return Ok(0);
         }
-        let mut touch = || {
-            on_disk
-                .iter()
-                .try_for_each(|(path, text)| write(path, text))
-        };
-        let verified = workspace::run_all_after_edit(checks, &changed, &mut touch)?;
+        let paths: Vec<&PathBuf> = original.keys().collect();
+        let mut touch = || Ok(files.touch(&paths)?);
+        let verified = workspace::run_all_after_edit(checks, &changed, &mut touch);
+        not_interrupted()?;
+        let verified = verified?;
         if verified.success {
             return Ok(answered);
         }

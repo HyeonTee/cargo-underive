@@ -11,8 +11,8 @@ The search (ADR-0001) compiles the workspace with derives removed, so the change
 
 The search edits the source files of the working tree in place, and puts them back.
 
-- Before the first edit, cargo-underive keeps the original content of every file it is going to touch in memory.
-- Without `--fix`, it writes the original content back when the search ends, whether it ended normally, with an error, with a panic or with Ctrl-C. After a report-only run the working tree is byte-for-byte what it was.
+- Before the first edit, cargo-underive keeps the original content of every file it is going to touch, in memory and on disk (ADR-0013).
+- Without `--fix`, it writes the original content back when the search ends, whether it ended normally, with an error, with a panic or with Ctrl-C. After a report-only run the working tree is byte-for-byte what it was. A file that somebody else changed in the meantime is left alone (ADR-0013).
 - With `--fix`, it leaves the files as they are at the end of the search, with the unused derives removed.
 - It refuses to start when the git working tree has uncommitted changes, unless `--allow-dirty` is given. This is the rule `cargo fix` uses, for the same reason: if something goes wrong, `git checkout` restores everything.
 - Edits are made on the original text by byte range. The files are never re-printed from a syntax tree, so formatting and comments outside the removed text do not change.
@@ -26,5 +26,5 @@ The search edits the source files of the working tree in place, and puts them ba
 ## Consequences
 
 - While a report-only run is in progress, the files on disk are temporarily different. An editor or a file watcher that is open on the workspace sees them change and change back. The documentation says so.
-- If the process is killed in a way it cannot catch (SIGKILL, power loss), the files stay in their edited state. The clean-tree requirement is what makes that recoverable.
+- If the process is killed in a way it cannot catch (SIGKILL, power loss), the files stay in their edited state until the next run puts them back (ADR-0013).
 - Because the first compile after the search sees the original content again, cargo's incremental cache stays valid for the user's next build.

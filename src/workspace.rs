@@ -13,6 +13,7 @@ use crate::select::Settings;
 
 use crate::check::{Check, CheckError, Diagnostic, DocTests, Outcome, Source};
 use crate::edit::{self, DeriveRef};
+use crate::files::{self, Files, FilesError, Restored};
 use crate::scan::{self, Condition, Trait, TypeDecl};
 
 /// The path with links resolved, as `std::fs::canonicalize` gives it, but on Windows without
@@ -112,6 +113,7 @@ impl std::error::Error for WorkspaceError {}
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
+    target_directory: PathBuf,
     packages: Vec<Package>,
     /// `[workspace.metadata]`, `null` without one.
     #[serde(default)]
@@ -157,9 +159,20 @@ impl Package {
     }
 }
 
-impl Workspace {
-    /// Reads the workspace that `dir` is in: every `.rs` file under each member's directory.
-    pub fn load(dir: &Path) -> Result<Workspace, WorkspaceError> {
+/// Where a workspace is, before its source files are read.
+pub struct Location {
+    /// The directory of the workspace's `Cargo.toml`, with links resolved.
+    pub root: PathBuf,
+    /// The directories of the members that are not under the root, with links resolved.
+    pub outside: Vec<PathBuf>,
+    /// Where a run keeps the original source files while it edits them (ADR-0013).
+    pub journal_dir: PathBuf,
+    metadata: Metadata,
+}
+
+impl Location {
+    /// Finds the workspace that `dir` is in.
+    pub fn find(dir: &Path) -> Result<Location, WorkspaceError> {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
         let output = Command::new(cargo)
             .current_dir(dir)
@@ -173,9 +186,38 @@ impl Workspace {
         }
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|e| WorkspaceError::Metadata(e.to_string()))?;
+        let root = resolve(&metadata.workspace_root)?;
+        let mut outside: Vec<PathBuf> = Vec::new();
+        for package in &metadata.packages {
+            let package_dir = package.manifest_path.parent().unwrap_or(Path::new("."));
+            let package_dir = resolve(package_dir)?;
+            if !package_dir.starts_with(&root) {
+                outside.push(package_dir);
+            }
+        }
+        Ok(Location {
+            journal_dir: files::journal_dir(&metadata.target_directory, &root),
+            root,
+            outside,
+            metadata,
+        })
+    }
+}
 
-        let resolve =
-            |path: &Path| resolved(path).map_err(|e| WorkspaceError::Io(path.to_path_buf(), e));
+fn resolve(path: &Path) -> Result<PathBuf, WorkspaceError> {
+    resolved(path).map_err(|e| WorkspaceError::Io(path.to_path_buf(), e))
+}
+
+impl Workspace {
+    /// Finds the workspace that `dir` is in and reads it.
+    #[cfg(test)]
+    pub fn load(dir: &Path) -> Result<Workspace, WorkspaceError> {
+        Workspace::read(Location::find(dir)?)
+    }
+
+    /// Reads the workspace: every `.rs` file under each member's directory.
+    pub fn read(location: Location) -> Result<Workspace, WorkspaceError> {
+        let Location { root, metadata, .. } = location;
         let mut found: BTreeMap<PathBuf, (bool, PathBuf)> = BTreeMap::new();
         for package in &metadata.packages {
             let closed = package.closed();
@@ -190,7 +232,6 @@ impl Workspace {
 
         // The settings are the workspace's. A package's own are read only when its
         // `Cargo.toml` is the workspace's as well.
-        let root = resolve(&metadata.workspace_root)?;
         let mut stray = Vec::new();
         let mut tables = Vec::new();
         if let Some(table) = metadata.metadata.get("underive") {
@@ -421,7 +462,8 @@ pub trait Build {
 #[derive(Debug)]
 pub enum BuildError {
     Check(CheckError),
-    Io(PathBuf, std::io::Error),
+    /// A source file could not be edited.
+    Files(FilesError),
     /// cargo took a package from its cache although its source had just been edited.
     Stale(PathBuf),
     /// The user asked to stop.
@@ -432,7 +474,7 @@ impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BuildError::Check(e) => e.fmt(f),
-            BuildError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            BuildError::Files(e) => e.fmt(f),
             BuildError::Stale(manifest) => write!(
                 f,
                 "cargo did not rebuild {} after its source was edited, so its answer cannot be trusted",
@@ -444,6 +486,12 @@ impl std::fmt::Display for BuildError {
 }
 
 impl std::error::Error for BuildError {}
+
+impl From<FilesError> for BuildError {
+    fn from(e: FilesError) -> Self {
+        BuildError::Files(e)
+    }
+}
 
 /// Compiles after source files were written. `edited` has each written file with the
 /// manifest of its package.
@@ -509,15 +557,13 @@ pub fn run_all_after_edit(
     Ok(last.expect("there is a check configuration"))
 }
 
-/// The workspace's files on disk (ADR-0004). It writes them with derives removed, compiles,
-/// and writes the original content back when it is dropped.
+/// The workspace's files on disk (ADR-0004). It writes them with derives removed and
+/// compiles. The [`Files`] put the original content back.
 pub struct Tree<'w> {
     workspace: &'w Workspace,
+    files: &'w mut Files,
     /// The check configurations. The workspace compiles when it does in each of them.
     checks: Vec<Check>,
-    /// For each file, what is on disk now when that is not the original content.
-    edited: Vec<Option<String>>,
-    restore_on_drop: bool,
     /// The doc tests, when the search has to compile them too.
     doc_tests: Option<DocTestBuild>,
 }
@@ -545,13 +591,12 @@ struct DocTestBuild {
 }
 
 impl<'w> Tree<'w> {
-    pub fn new(workspace: &'w Workspace, checks: Vec<Check>) -> Self {
+    pub fn new(workspace: &'w Workspace, checks: Vec<Check>, files: &'w mut Files) -> Self {
         assert!(!checks.is_empty(), "a tree needs a check configuration");
         Tree {
             workspace,
+            files,
             checks,
-            edited: workspace.files.iter().map(|_| None).collect(),
-            restore_on_drop: true,
             doc_tests: None,
         }
     }
@@ -624,43 +669,35 @@ impl<'w> Tree<'w> {
             by_file.entry(id.file).or_default().insert(id.at);
         }
         let mut written = Vec::new();
+        let mut changes = BTreeMap::new();
         for (index, file) in self.workspace.files.iter().enumerate() {
-            let wanted = by_file
-                .get(&index)
-                .map(|refs| edit::remove(&file.source, &file.types, refs))
-                .filter(|text| *text != file.source);
-            if wanted != self.edited[index] {
-                let text = wanted.as_deref().unwrap_or(&file.source);
-                std::fs::write(&file.path, text)
-                    .map_err(|e| BuildError::Io(file.path.clone(), e))?;
-                self.edited[index] = wanted;
+            let wanted = match by_file.get(&index) {
+                Some(refs) => edit::remove(&file.source, &file.types, refs),
+                None => file.source.clone(),
+            };
+            if wanted != self.files.current(&file.path).unwrap_or(&file.source) {
+                self.files.hold(&file.path, &file.source);
+                changes.insert(file.path.clone(), wanted);
                 written.push(index);
             }
         }
+        self.files.write(&changes)?;
         Ok(written)
     }
 
     /// Writes the current content of the given files again, which gives them a new
     /// modification time.
-    fn touch(&self, files: &[usize]) -> Result<(), BuildError> {
-        for &index in files {
-            let file = &self.workspace.files[index];
-            let text = self.edited[index].as_deref().unwrap_or(&file.source);
-            std::fs::write(&file.path, text).map_err(|e| BuildError::Io(file.path.clone(), e))?;
-        }
-        Ok(())
+    fn touch(&mut self, files: &[usize]) -> Result<(), BuildError> {
+        let paths: Vec<&PathBuf> = files
+            .iter()
+            .map(|&index| &self.workspace.files[index].path)
+            .collect();
+        Ok(self.files.touch(&paths)?)
     }
 
-    /// Writes the original content back.
-    pub fn restore(&mut self) -> Result<(), BuildError> {
-        self.write(&BTreeSet::new()).map(|_| ())
-    }
-
-    /// Leaves the files without the derives in `removed`, for `--fix`.
-    pub fn keep(mut self, removed: &BTreeSet<DeriveId>) -> Result<(), BuildError> {
-        self.write(removed)?;
-        self.restore_on_drop = false;
-        Ok(())
+    /// Writes the original content back, but not over what somebody else has changed.
+    pub fn restore(&mut self) -> Restored {
+        self.files.restore()
     }
 }
 
@@ -675,8 +712,8 @@ impl Build for Tree<'_> {
         // As `run_all_after_edit`, and a configuration also fails when it compiles with a
         // warning that the unchanged workspace does not have (ADR-0008).
         let mut last = None;
-        for check in &self.checks {
-            let mut outcome = run_after_edit(check, &edited, &mut || self.touch(&written))?;
+        for check in self.checks.clone() {
+            let mut outcome = run_after_edit(&check, &edited, &mut || self.touch(&written))?;
             if !outcome.success {
                 return Ok(outcome);
             }
@@ -709,14 +746,6 @@ impl Build for Tree<'_> {
             outcome.errors_from = Source::DocTests;
         }
         Ok(outcome)
-    }
-}
-
-impl Drop for Tree<'_> {
-    fn drop(&mut self) {
-        if self.restore_on_drop {
-            let _ = self.restore();
-        }
     }
 }
 
@@ -878,7 +907,8 @@ mod tests {
             .map(|c| c.id)
             .collect();
         assert_eq!(gated.len(), 1);
-        let mut tree = Tree::new(&workspace, baseline.checks.clone());
+        let mut files = testutil::files(&copy);
+        let mut tree = Tree::new(&workspace, baseline.checks.clone(), &mut files);
         assert!(tree.build(&gated).unwrap().success);
     }
 
@@ -920,8 +950,10 @@ mod tests {
             .iter()
             .map(|c| c.id)
             .collect();
+        let checks = vec![Check::new(&copy)];
         {
-            let mut tree = Tree::new(&workspace, vec![Check::new(&copy)]);
+            let mut files = testutil::files(&copy);
+            let mut tree = Tree::new(&workspace, checks.clone(), &mut files);
             tree.write(&all).unwrap();
             let edited = std::fs::read_to_string(&file.path).unwrap();
             assert_ne!(edited, file.source);
@@ -929,9 +961,11 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&file.path).unwrap(), file.source);
 
-        Tree::new(&workspace, vec![Check::new(&copy)])
-            .keep(&all)
-            .unwrap();
+        let mut files = testutil::files(&copy);
+        let mut tree = Tree::new(&workspace, checks, &mut files);
+        tree.write(&all).unwrap();
+        files.finish().unwrap();
+        drop(files);
         assert!(
             !std::fs::read_to_string(&file.path)
                 .unwrap()

@@ -686,7 +686,8 @@ mod tests {
 
         let mut rounds = Vec::new();
         let found = {
-            let mut tree = Tree::new(&workspace, baseline.checks.clone());
+            let mut files = testutil::files(&copy);
+            let mut tree = Tree::new(&workspace, baseline.checks.clone(), &mut files);
             if candidates.iter().any(|c| c.in_reach_of_doc_tests) {
                 let doc_tests = crate::configure::doc_tests(&baseline.checks).unwrap();
                 tree = tree.with_doc_tests(doc_tests, &candidates);
@@ -749,14 +750,15 @@ mod tests {
         println!("baseline {:.1}s", started.elapsed().as_secs_f32());
         let candidates = workspace.candidates(&baseline.seen);
         println!("{} candidates", candidates.len());
-        let mut tree = Tree::new(&workspace, baseline.checks.clone());
+        let mut files = testutil::files(&workspace.root);
+        let mut tree = Tree::new(&workspace, baseline.checks.clone(), &mut files);
         let mut last = std::time::Instant::now();
         let found = search(&candidates, &workspace.defaults, &mut tree, &mut |r| {
             println!("{r:?} {:.1}s", last.elapsed().as_secs_f32());
             last = std::time::Instant::now();
         })
         .unwrap();
-        drop(tree);
+        drop(files);
         for c in candidates.iter().filter(|c| found.unused.contains(&c.id)) {
             let relative = c.file.strip_prefix(&workspace.root).unwrap().display();
             println!("{relative}:{} {} {}", c.line, c.type_name, c.tr.name());
